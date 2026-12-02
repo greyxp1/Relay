@@ -27,7 +27,9 @@ fn nals(frame: &[u8], valid: fn(&[u8]) -> bool) -> Result<Vec<(usize, usize)>> {
         let prefix = if i > 0 && frame[i - 1] == 0 { i - 1 } else { i };
         match nals.last_mut() {
             Some((_, end)) => *end = prefix,
-            None if prefix != 0 => return Err("Video frame is not Annex B".into()),
+            None if frame[..prefix].iter().any(|&byte| byte != 0) => {
+                return Err("Video frame is not Annex B".into());
+            }
             None => {}
         }
         nals.push((i + 3, frame.len()));
