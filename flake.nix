@@ -8,8 +8,8 @@
     davey = pkgs.fetchFromGitHub {
       owner = "Snazzah";
       repo = "davey";
-      rev = "ad44015e9c2beaa7f75b5bfa9ba2ab272776b372";
-      hash = "sha256-0k+MTSR/XFG2BseoOw0EyQGgcbQOdx9ULDGH4zc7XZs=";
+      rev = "0a2e5202872ec29570c92503b48952b3d82af0d4";
+      hash = "sha256-1zjoWavhwDsFse+BxGBl/sCfwCwo4EpPEjI9bkmPIjU=";
     };
     # PipeWire 1.6.9 predates the merged keepalive fix in !3096.
     pipewire = pkgs.pipewire.overrideAttrs (old: {
