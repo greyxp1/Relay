@@ -73,7 +73,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn serve(stream: TcpStream, clients: Arc<Semaphore>) {
     let mut permit = None;
-    let config = WebSocketConfig::default().max_message_size(Some(16384));
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(16384))
+        .max_frame_size(Some(16384));
     // The callback error type is fixed by tungstenite.
     #[allow(clippy::result_large_err)]
     let callback = |request: &Request, response: Response| {
