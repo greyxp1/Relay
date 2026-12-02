@@ -242,9 +242,7 @@ function syncVoice() {
     const state = voiceState();
     const source = JSON.stringify(state);
     for (const connection of connections.values()) {
-        if (!connection.owner) {
-            if (source !== connection.source) { send({ op: "voice", id: connection.id, ...state }); connection.source = source; }
-        }
+        if (!connection.owner && source !== connection.source) { send({ op: "voice", id: connection.id, ...state }); connection.source = source; }
     }
 }
 

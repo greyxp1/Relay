@@ -227,7 +227,6 @@ impl Playback {
                     .await
                     .map_err(|_| "Stream audio setup stopped".to_owned())
                     .and_then(|result| result);
-                self.stream = StreamPlayback::Failed;
                 self.stream = StreamPlayback::Playing(result?);
             }
             _ => {}

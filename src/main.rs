@@ -97,7 +97,8 @@ fn authorize(
     if request.uri().path() != "/media" {
         return Err(StatusCode::NOT_FOUND);
     }
-    if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some("127.0.0.1:38446")
+    if headers.get(header::HOST).and_then(|h| h.to_str().ok())
+        != Some("127.0.0.1:38446")
         || !matches!(
             headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()),
             Some(
