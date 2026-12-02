@@ -228,11 +228,15 @@ function discordAudioDevice(input: boolean): string {
     return devices[id]?.name || id;
 }
 function voiceState() {
+    const users: Record<string, number> = {};
+    for (const state of Object.values(VoiceStateStore.getVoiceStatesForChannel(SelectedChannelStore.getVoiceChannelId()) ?? {})) {
+        const volume = voiceVolume(state.userId);
+        if (volume !== 1) users[state.userId] = volume;
+    }
     return { source: discordAudioDevice(true) || null, volume: MediaEngineStore.getInputVolume() / 100,
         mute: MediaEngineStore.isMute(), deaf: MediaEngineStore.isDeaf(),
         output: discordAudioDevice(false), outputVolume: MediaEngineStore.getOutputVolume() / 100,
-        users: Object.fromEntries(Object.values(VoiceStateStore.getVoiceStatesForChannel(SelectedChannelStore.getVoiceChannelId()) ?? {})
-            .map(state => [state.userId, voiceVolume(state.userId)]).filter(([, volume]) => volume !== 1)) };
+        users };
 }
 function voiceVolume(user: string) {
     return MediaEngineStore.isLocalMute(user) ? 0 : MediaEngineStore.getLocalVolume(user) / 100;

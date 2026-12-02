@@ -580,9 +580,12 @@ async fn run_session(
                         speakers.push(user);
                     }
                     speakers.sort_unstable();
-                    let users: Vec<_> = speakers.iter().map(u64::to_string).collect();
-                    if speakers != shown && output.try_send(text(json!({"op":"speakers", "users":users, "id":id}))).is_ok() {
-                        shown = speakers;
+                    if speakers != shown {
+                        if let Ok(permit) = output.try_reserve() {
+                            let users: Vec<_> = speakers.iter().map(u64::to_string).collect();
+                            permit.send(text(json!({"op":"speakers", "users":users, "id":id})));
+                            shown = speakers;
+                        }
                     }
                 }
             }
