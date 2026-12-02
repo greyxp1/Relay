@@ -483,18 +483,8 @@ const plugin = definePlugin({
     owns(rtc: RTC) { return connections.has(rtc); },
     connect(rtc: RTC, endpoint: string | null, token: string | null) {
         const existing = connections.get(rtc);
-        if (existing && !existing.ended && rtc.isStreamSender() && endpoint && token && !rtc._destroyed) {
-            rtc._cancelReconnect();
-            rtc._cleanupSocket();
-            if (rtc._nextChannelId) { rtc._channelId = rtc._nextChannelId; rtc._nextChannelId = undefined; }
-            rtc.endpoint = endpoint;
-            rtc.token = token;
-            existing.ready = false;
-            rtc.setState("RTC_CONNECTING");
-            send({ op: "reconnect", id: existing.id, endpoint: endpoint.replace(/^wss?:\/\//, "").replace(/\/$/, ""), token });
-            return;
-        }
-        this.disconnect(rtc, !!(existing && !rtc._destroyed));
+        const resume = existing && !existing.ended && rtc.isStreamSender() && endpoint && token && !rtc._destroyed;
+        if (!resume) this.disconnect(rtc, !!existing && !rtc._destroyed);
         if (rtc._destroyed) return;
         rtc._cancelReconnect();
         rtc._cleanupSocket();
@@ -502,6 +492,13 @@ const plugin = definePlugin({
         rtc.endpoint = endpoint;
         rtc.token = token;
         if (!endpoint || !token) { rtc.setState("AWAITING_ENDPOINT"); return; }
+        const host = endpoint.replace(/^wss?:\/\//, "").replace(/\/$/, "");
+        if (resume) {
+            existing.ready = false;
+            rtc.setState("RTC_CONNECTING");
+            send({ op: "reconnect", id: existing.id, endpoint: host, token });
+            return;
+        }
         const owner = rtc.context === "stream" ? rtc.getExtraConnectionOptions().streamUserId : undefined;
         const connection: Connection = { id: crypto.randomUUID(), rtc, owner, ready: false, started: false };
         connections.set(rtc, connection);
@@ -510,7 +507,7 @@ const plugin = definePlugin({
         ensurePlayback().then(current => {
             if (!active || connections.get(rtc) !== connection || playback !== current) return;
             send({ op: "connect", id: connection.id, user: rtc.userId, session: rtc.sessionId,
-                server: rtc.trueServerId, channel: rtc.trueChannelId, endpoint: endpoint.replace(/^wss?:\/\//, "").replace(/\/$/, ""), token,
+                server: rtc.trueServerId, channel: rtc.trueChannelId, endpoint: host, token,
                 sending: rtc.isStreamSender(), ...voiceState() });
             syncVoice();
         }).catch(error => {

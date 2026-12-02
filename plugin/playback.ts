@@ -81,6 +81,7 @@ interface PlaybackScreen {
   writer: WritableStreamDefaultWriter<VideoFrame>
   started: boolean
   recovering?: boolean
+  decoding?: PlaybackDecoder
 }
 interface PlaybackConnection {
   url: string
@@ -109,11 +110,10 @@ declare const MediaStreamTrackGenerator: {
 }
 export class BrowserPlayback {
   screens = new Map<string, PlaybackScreen>()
-  decoders = new Map<string, PlaybackDecoder>()
+  private decoderCount = 0
   failed = new Set<string>()
   closed = false
   socket: Worker
-  ready: Promise<void>
   disconnected?: () => void
   private audio?: { context: AudioContext; mixer: Promise<AudioWorkletNode> }
   private streamInputs = new Map<StreamOutput, StreamInput>()
@@ -123,7 +123,7 @@ export class BrowserPlayback {
   async start() {
     if (this.closed) return
     const socket = this.socket = new Worker(this.connection.worker, { type: 'module' })
-    this.ready = new Promise<void>((resolve, reject) => {
+    const connected = new Promise<void>((resolve, reject) => {
       let ready = false
       socket.onmessage = ({ data }) => {
         if (data.closed) { disconnected(); return }
@@ -144,7 +144,7 @@ export class BrowserPlayback {
       socket.onerror = disconnected
     })
     socket.postMessage({ url: this.connection.url })
-    await this.ready
+    await connected
   }
   routeStreamAudio(output: StreamOutput) {
     const element = output.audioElement
@@ -248,13 +248,13 @@ export class BrowserPlayback {
     if (bytes[0] !== 2) throw new Error('Invalid local media frame type.')
     const time = Number(view.getBigUint64(10)) / 4294967296
     const screen = this.screen(user)
-    let entry = this.decoders.get(user)
+    let entry = screen.decoding
     if (!entry) {
       if (!(bytes[1] & 1)) return
-      if (this.decoders.size >= 128) throw new Error('Too many video streams.')
+      if (this.decoderCount >= 128) throw new Error('Too many video streams.')
       if (!globalThis.VideoDecoder) throw new Error('This browser needs WebCodecs video decoding support to show the preview.')
       const codec = streamVideoCodec(bytes.subarray(18), bytes[1] >> 1)
-      const active = () => !this.closed && this.decoders.get(user) === entry
+      const active = () => !this.closed && screen.decoding === entry
       const decoder = new VideoDecoder({
         output: frame => {
           if (!active() || screen.writer.desiredSize <= 0) { frame.close(); return }
@@ -268,20 +268,22 @@ export class BrowserPlayback {
         error: error => { if (active()) this.fail(error, user) },
       })
       entry = { last: -1, decoder }
-      this.decoders.set(user, entry)
+      screen.decoding = entry
+      this.decoderCount++
       // Allow decoder buffering so software AV1 previews can keep up with high-FPS capture.
       decoder.configure({ codec })
     }
     if (time <= entry.last) return
-    if (entry.decoder.decodeQueueSize >= 32) { this.recover(user); return }
+    if (entry.decoder.decodeQueueSize >= 32) {
+      this.reset(user)
+      screen.recovering = true
+      this.report('', user, true)
+      return
+    }
     entry.last = time
     entry.decoder.decode(new EncodedVideoChunk({
       type: bytes[1] & 1 ? 'key' : 'delta', timestamp: Math.round(time * 1e6), data: bytes.subarray(18),
     }))
-  }
-  retire(id: string, entry: PlaybackDecoder) {
-    if (entry.decoder.state !== 'closed') entry.decoder.close()
-    this.decoders.delete(id)
   }
   screen(owner: string) {
     if (this.closed) throw new Error('The local media connection closed.')
@@ -308,17 +310,16 @@ export class BrowserPlayback {
     }
     return screen
   }
-  reset(owner?: string) {
-    if (owner) this.failed.delete(owner)
-    else this.failed.clear()
-    for (const [id, entry] of this.decoders) {
-      if (owner && id !== owner) continue
-      this.retire(id, entry)
+  reset(owner: string) {
+    this.failed.delete(owner)
+    const screen = this.screens.get(owner)
+    if (!screen) return
+    if (screen.decoding) {
+      if (screen.decoding.decoder.state !== 'closed') screen.decoding.decoder.close()
+      screen.decoding = undefined
+      this.decoderCount--
     }
-    for (const [id, screen] of this.screens) {
-      if (owner && id !== owner) continue
-      screen.recovering = false
-    }
+    screen.recovering = false
   }
   removeScreen(owner: string) {
     this.reset(owner)
@@ -326,12 +327,6 @@ export class BrowserPlayback {
     screen?.stream.getTracks().forEach(track => track.stop())
     screen?.writer.abort().catch(() => {})
     this.screens.delete(owner)
-  }
-  recover(owner: string) {
-    if (this.closed || this.screen(owner).recovering) return
-    this.reset(owner)
-    this.screen(owner).recovering = true
-    this.report('', owner, true)
   }
   fail(error: Error, owner?: string) {
     if (this.closed || (owner && this.failed.has(owner))) return
@@ -348,7 +343,7 @@ export class BrowserPlayback {
     void this.audio?.context.close().catch(() => {})
     this.socket?.terminate()
     this.disconnected?.()
-    this.reset()
     for (const owner of this.screens.keys()) this.removeScreen(owner)
+    this.failed.clear()
   }
 }
