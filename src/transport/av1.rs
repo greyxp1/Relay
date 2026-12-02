@@ -76,7 +76,9 @@ pub(super) fn payloads(frame: &[u8], keyframe: bool, limit: usize) -> Result<Pay
     } else {
         0
     };
-    let mut payloads = Payloads::default();
+    let bytes: usize = obus.iter().map(|obu| obu.len()).sum();
+    let packets = bytes.div_ceil(limit - 1 - leb128_len(limit - 1));
+    let mut payloads = Payloads::with_capacity(bytes + packets, packets);
     // Elements of the open packet: bytes, continued from and continuing into another packet.
     let mut elements: Vec<(&[u8], bool, bool)> = Vec::new();
     let mut used = 1;

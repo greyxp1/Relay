@@ -15,13 +15,19 @@ const REPAIR_INTERVAL: Duration = Duration::from_millis(40);
 const REPAIR_SHARE: f64 = 0.2;
 
 /// RTP payloads of one frame, stored back to back to avoid an allocation per packet.
-#[derive(Default)]
 pub(super) struct Payloads {
     data: Vec<u8>,
     ends: Vec<usize>,
 }
 
 impl Payloads {
+    pub fn with_capacity(bytes: usize, packets: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(bytes),
+            ends: Vec::with_capacity(packets),
+        }
+    }
+
     pub fn push(&mut self, parts: &[&[u8]]) {
         for part in parts {
             self.data.extend_from_slice(part);

@@ -48,8 +48,13 @@ pub(super) fn payloads(frame: &[u8], codec: Codec, limit: usize) -> Result<Paylo
         Codec::H265 => (2, h265_nal),
         _ => return Err("Expected an Annex B video codec".into()),
     };
-    let mut payloads = Payloads::default();
-    for (start, end) in nals(frame, valid)? {
+    let nals = nals(frame, valid)?;
+    let room = limit - header - 1;
+    let bytes: usize = nals.iter().map(|(start, end)| end - start).sum();
+    let extra = bytes / room;
+    // A fragmented NAL adds one FU header per extra packet and one extra byte to the first.
+    let mut payloads = Payloads::with_capacity(bytes + extra * (header + 2), nals.len() + extra);
+    for (start, end) in nals {
         let nal = &frame[start..end];
         if nal.len() <= limit {
             payloads.push(&[nal]);
@@ -61,8 +66,8 @@ pub(super) fn payloads(frame: &[u8], codec: Codec, limit: usize) -> Result<Paylo
             // The FU payload header keeps F, LayerId and TID from the NAL header.
             ([(nal[0] & 0x81) | (49 << 1), nal[1]], (nal[0] >> 1) & 63)
         };
-        let chunks = (nal.len() - header).div_ceil(limit - header - 1);
-        for (part, chunk) in nal[header..].chunks(limit - header - 1).enumerate() {
+        let chunks = (nal.len() - header).div_ceil(room);
+        for (part, chunk) in nal[header..].chunks(room).enumerate() {
             let edge = if part == 0 { 0x80 } else { 0 } | if part + 1 == chunks { 0x40 } else { 0 };
             payloads.push(&[&fu[..header], &[kind | edge], chunk]);
         }
