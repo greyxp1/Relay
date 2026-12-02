@@ -1,5 +1,6 @@
-//! H.264 Annex B parsing, RFC 6184 packetization and SPS normalization.
+//! H.264 and H.265 Annex B packetization and H.264 SPS normalization.
 use super::pacer::Payloads;
+use crate::capture::Codec;
 use std::{borrow::Cow, mem::MaybeUninit};
 
 #[allow(dead_code, non_camel_case_types, non_snake_case)]
@@ -9,13 +10,18 @@ mod parser {
 
 type Result<T> = std::result::Result<T, String>;
 
-fn valid(nal: &[u8]) -> bool {
+fn h264_nal(nal: &[u8]) -> bool {
     nal.first()
         .is_some_and(|&header| header & 0x80 == 0 && (1..=23).contains(&(header & 31)))
 }
 
+/// Forbidden bit clear, nonzero TemporalId, and no RTP-only types.
+fn h265_nal(nal: &[u8]) -> bool {
+    nal.len() > 2 && nal[0] & 0x80 == 0 && (nal[0] >> 1) < 48 && nal[1] & 7 != 0
+}
+
 /// Annex B NAL units, each checked by `valid`.
-pub(super) fn nals(frame: &[u8], valid: fn(&[u8]) -> bool) -> Result<Vec<(usize, usize)>> {
+fn nals(frame: &[u8], valid: fn(&[u8]) -> bool) -> Result<Vec<(usize, usize)>> {
     let mut nals: Vec<(usize, usize)> = Vec::new();
     for i in memchr::memmem::find_iter(frame, &[0, 0, 1]) {
         let prefix = if i > 0 && frame[i - 1] == 0 { i - 1 } else { i };
@@ -34,12 +40,12 @@ pub(super) fn nals(frame: &[u8], valid: fn(&[u8]) -> bool) -> Result<Vec<(usize,
 
 /// RFC 6184 single NAL units and FU-A fragments, or RFC 7798 for H.265 with a
 /// two-byte header, splitting NAL units that exceed `limit`.
-pub(super) fn packetize(
-    frame: &[u8],
-    limit: usize,
-    header: usize,
-    valid: fn(&[u8]) -> bool,
-) -> Result<Payloads> {
+pub(super) fn payloads(frame: &[u8], codec: Codec, limit: usize) -> Result<Payloads> {
+    let (header, valid): (usize, fn(&[u8]) -> bool) = match codec {
+        Codec::H264 => (1, h264_nal),
+        Codec::H265 => (2, h265_nal),
+        _ => return Err("Expected an Annex B video codec".into()),
+    };
     let mut payloads = Payloads::default();
     for (start, end) in nals(frame, valid)? {
         let nal = &frame[start..end];
@@ -62,15 +68,11 @@ pub(super) fn packetize(
     Ok(payloads)
 }
 
-pub(super) fn payloads(frame: &[u8], limit: usize) -> Result<Payloads> {
-    packetize(frame, limit, 1, valid)
-}
-
 /// Keep baseline SPS bytes stable through WebRTC's receive-side VUI rewriter.
-pub(super) fn normalize(frame: &[u8]) -> Result<Cow<'_, [u8]>> {
+pub(super) fn normalize_h264(frame: &[u8]) -> Result<Cow<'_, [u8]>> {
     let mut output = None;
     let mut copied = 0;
-    for (start, end) in nals(frame, valid)? {
+    for (start, end) in nals(frame, h264_nal)? {
         if frame[start] & 31 == 7 {
             if let Some(sps) = rewrite_sps(&frame[start..end])? {
                 let out = output.get_or_insert_with(|| Vec::with_capacity(frame.len() + 16));

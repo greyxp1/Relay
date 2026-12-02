@@ -1,9 +1,43 @@
-//! Per-connection DAVE state.
+//! Shared call identity and per-connection DAVE state.
 use super::USERS;
-use crate::{capture::Codec, dave};
-use davey::{DaveSession, MediaType, ProposalsOperationType};
-use std::collections::BTreeMap;
+use crate::capture::Codec;
+use davey::{DaveSession, MediaType, ProposalsOperationType, SigningKeyPair};
+use std::{collections::BTreeMap, num::NonZeroU16, rc::Rc};
 use tokio::time::Instant;
+use zeroize::Zeroize;
+
+/// One ephemeral signing identity for all related voice and Go Live sessions.
+pub struct Identity {
+    pub user_id: u64,
+    keys: SigningKeyPair,
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.keys.private.zeroize();
+    }
+}
+
+impl Identity {
+    pub fn new(user: &str) -> Result<Rc<Self>, String> {
+        if user.len() > 20 || !user.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("DAVE user ID must be a decimal uint64".into());
+        }
+        let user_id = user
+            .parse()
+            .map_err(|_| "DAVE user ID must be a decimal uint64")?;
+        Ok(Rc::new(Self {
+            user_id,
+            keys: SigningKeyPair::generate(),
+        }))
+    }
+
+    fn session(&self, group: u64, version: u16) -> Result<DaveSession, String> {
+        let version = NonZeroU16::new(version).ok_or("DAVE requires encryption")?;
+        DaveSession::new(version, self.user_id, group, Some(&self.keys))
+            .map_err(|_| "DAVE initialization failed".into())
+    }
+}
 
 pub(super) struct Mls {
     pub session: DaveSession,
@@ -17,7 +51,7 @@ pub(super) struct Mls {
 
 impl Mls {
     pub fn new(
-        identity: &dave::Identity,
+        identity: &Identity,
         group: u64,
         version: u16,
         external: Option<&[u8]>,
@@ -132,7 +166,12 @@ impl Mls {
         if frame.is_empty() {
             return Err("Empty DAVE frame".into());
         }
-        let (media, codec) = dave::media_codec(codec);
+        let (media, codec) = match codec {
+            Codec::Opus => (MediaType::AUDIO, davey::Codec::OPUS),
+            Codec::H264 => (MediaType::VIDEO, davey::Codec::H264),
+            Codec::H265 => (MediaType::VIDEO, davey::Codec::H265),
+            Codec::Av1 => (MediaType::VIDEO, davey::Codec::AV1),
+        };
         self.session
             .encrypt_into(media, codec, frame, &mut self.scratch)
             .map_err(|_| "DAVE frame encryption failed")?;

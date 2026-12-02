@@ -1,6 +1,5 @@
 mod call;
 mod capture;
-mod dave;
 mod playback;
 mod share_audio;
 mod transport;
@@ -23,6 +22,14 @@ use tokio_tungstenite::{
 pub type WebSocket = WebSocketStream<TcpStream>;
 
 const PORT: u16 = 38446;
+
+/// Leave a select branch dormant until its resource exists.
+async fn when_some<F: std::future::Future>(future: Option<F>) -> F::Output {
+    match future {
+        Some(future) => future.await,
+        None => std::future::pending().await,
+    }
+}
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -97,8 +104,7 @@ fn authorize(
     if request.uri().path() != "/media" {
         return Err(StatusCode::NOT_FOUND);
     }
-    if headers.get(header::HOST).and_then(|h| h.to_str().ok())
-        != Some("127.0.0.1:38446")
+    if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some("127.0.0.1:38446")
         || !matches!(
             headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()),
             Some(

@@ -160,7 +160,7 @@ pub struct Capture {
     audio: Option<Box<ShareAudio>>,
 }
 
-fn launch(description: &str) -> Result<gst::Pipeline, String> {
+pub(crate) fn launch(description: &str) -> Result<gst::Pipeline, String> {
     gst::parse::launch(description)
         .map_err(|e| e.to_string())?
         .downcast::<gst::Pipeline>()
@@ -324,7 +324,8 @@ impl Capture {
         );
         let target = name.clone();
         let router = tokio::task::spawn_blocking(move || {
-            ShareAudio::open(target).map_err(|error| format!("Could not isolate share audio: {error}"))
+            ShareAudio::open(target)
+                .map_err(|error| format!("Could not isolate share audio: {error}"))
         })
         .await
         .map_err(|_| "Audio isolation stopped")??;

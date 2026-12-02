@@ -4,8 +4,9 @@
 //! the established session before the call ends.
 use crate::{
     capture::{self, Codec},
-    dave,
+    when_some,
 };
+use davey::DAVE_PROTOCOL_VERSION;
 use futures_util::{SinkExt, StreamExt};
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
@@ -13,6 +14,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
+    rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -29,13 +31,13 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 use zeroize::Zeroizing;
+mod annex_b;
 mod av1;
-mod h264;
-mod h265;
 mod mls;
 mod pacer;
 mod rate;
 mod rtp;
+pub use mls::Identity;
 use mls::Mls;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -44,10 +46,9 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 // Deliberately neither Debug nor Serialize. Never include credentials or remote
 // payloads/native MLS error strings in errors, callbacks, or logs.
-#[derive(Clone)]
 pub struct Credentials {
     /// Clone the same identity for all connections belonging to this call.
-    pub identity: dave::Identity,
+    pub identity: Rc<Identity>,
     pub server_id: String,
     pub channel_id: String,
     pub user_id: String,
@@ -97,11 +98,11 @@ pub struct ReceivedFrame {
 /// Cancel by dropping the future. Errors are sanitized.
 /// The caller owns capture and drops it when this returns.
 pub async fn run(
-    credentials: Credentials,
+    credentials: &Credentials,
     mode: Mode,
-    mut report: impl FnMut(Status),
+    status_tx: watch::Sender<Status>,
 ) -> Result<(), String> {
-    Call::connect(credentials, mode, &mut report)
+    Call::connect(credentials, mode, status_tx)
         .await?
         .run()
         .await
@@ -147,10 +148,10 @@ fn id(v: &Value) -> Result<String, String> {
         .map(str::to_owned)
         .ok_or_else(|| "Malformed voice user ID".into())
 }
-fn version(v: &Value, key: &str, max: u16) -> Result<u16, String> {
+fn version(v: &Value, key: &str) -> Result<u16, String> {
     int(v, key)
         .ok()
-        .filter(|value| (1..=max).contains(value))
+        .filter(|value| (1..=DAVE_PROTOCOL_VERSION).contains(value))
         .ok_or_else(|| "Unsupported DAVE version, plaintext forbidden".into())
 }
 async fn open(value: &str) -> Result<Socket, String> {
@@ -198,20 +199,6 @@ async fn next_frame(mode: &mut Mode, video_ready: bool) -> Option<capture::Frame
     }
 }
 
-async fn sleep_until(deadline: Option<std::time::Instant>) {
-    match deadline {
-        Some(deadline) => time::sleep_until(Instant::from_std(deadline)).await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn receive(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> std::io::Result<usize> {
-    match socket {
-        Some(socket) => socket.recv(buffer).await,
-        None => std::future::pending().await,
-    }
-}
-
 // Audio and video have independent RTP sequence numbers, clocks and reports.
 struct Sender {
     sequence: u16,
@@ -236,6 +223,16 @@ impl Sender {
         }
     }
 
+    fn timestamp_at(&self, now: Instant, codec: Codec) -> u32 {
+        let elapsed =
+            now.duration_since(self.last_media).as_micros() * u128::from(codec.clock()) / 1_000_000;
+        self.timestamp.wrapping_add(elapsed as u32)
+    }
+
+    fn report(&self, ssrc: u32, timestamp: u32) -> Option<Vec<u8>> {
+        (self.packets != 0).then(|| rtp::sender_report(ssrc, timestamp, self.packets, self.octets))
+    }
+
     /// Repairs pass no timestamp and leave the media clock mapping alone.
     fn sent(&mut self, timestamp: Option<u32>, octets: usize) {
         if let Some(timestamp) = timestamp {
@@ -250,10 +247,9 @@ impl Sender {
 
 struct Call<'a> {
     mode: Mode,
-    credentials: Credentials,
-    max_version: u16,
+    credentials: &'a Credentials,
     status: Status,
-    on_status: &'a mut dyn FnMut(Status),
+    status_tx: watch::Sender<Status>,
     ws: Socket,
     resuming: bool,
     // Signaling and MLS.
@@ -293,9 +289,9 @@ struct Call<'a> {
 
 impl<'a> Call<'a> {
     async fn connect(
-        c: Credentials,
+        c: &'a Credentials,
         mode: Mode,
-        on_status: &'a mut dyn FnMut(Status),
+        status_tx: watch::Sender<Status>,
     ) -> Result<Self, String> {
         let mut status = Status::default();
         let (video, video_codec, pacing) = match &mode {
@@ -330,9 +326,8 @@ impl<'a> Call<'a> {
         if !(1..=4096).contains(&c.session_id.len()) || !(1..=4096).contains(&c.token.len()) {
             return Err("Invalid voice credentials".into());
         }
-        let max_version = davey::DAVE_PROTOCOL_VERSION;
         let mut ws = open(&c.endpoint).await?;
-        let mut identify = json!({"server_id":c.server_id,"channel_id":c.channel_id,"user_id":c.user_id,"session_id":c.session_id.as_str(),"token":c.token.as_str(),"max_dave_protocol_version":max_version,"video":true});
+        let mut identify = json!({"server_id":c.server_id,"channel_id":c.channel_id,"user_id":c.user_id,"session_id":c.session_id.as_str(),"token":c.token.as_str(),"max_dave_protocol_version":DAVE_PROTOCOL_VERSION,"video":true});
         if video {
             identify["streams"] = json!([{"type":"screen","rid":"100","quality":100}]);
         }
@@ -347,9 +342,8 @@ impl<'a> Call<'a> {
             mode,
             users: BTreeSet::from([c.user_id.clone()]),
             credentials: c,
-            max_version,
             status,
-            on_status,
+            status_tx,
             ws,
             resuming: false,
             ssrc_users: BTreeMap::new(),
@@ -394,12 +388,12 @@ impl<'a> Call<'a> {
             // Propagate pacer pressure to raw-frame admission instead of dropping encoded references.
             let video_ready = pacer.is_none_or(pacer::Pacer::can_enqueue);
             tokio::select! {
-                _ = sleep_until(deadline) => self.send_video().await?,
+                _ = when_some(deadline.map(|at| time::sleep_until(at.into()))) => self.send_video().await?,
                 _ = tick.tick() => self.tick().await?,
                 frame = next_frame(&mut self.mode, video_ready) => {
                     self.send_frame(frame.ok_or("Media input ended")?).await?;
                 }
-                size = receive(self.udp.as_ref(), &mut buffer) => {
+                size = when_some(self.udp.as_ref().map(|udp| udp.recv(&mut buffer))) => {
                     let size = size.map_err(|_| "Voice UDP receive failed")?;
                     self.on_udp(&mut buffer[..size]).await?;
                 }
@@ -418,8 +412,9 @@ impl<'a> Call<'a> {
         }
     }
 
-    fn report(&mut self) {
-        (self.on_status)(self.status);
+    fn report(&self) {
+        self.status_tx
+            .send_if_modified(|previous| std::mem::replace(previous, self.status) != self.status);
     }
 
     /// UDP media, transport keys and DAVE state carry over, and Discord replays
@@ -430,7 +425,7 @@ impl<'a> Call<'a> {
         }
         self.resuming = true;
         self.ws = open(&self.credentials.endpoint).await?;
-        let c = &self.credentials;
+        let c = self.credentials;
         let resume = json!({"server_id":c.server_id,"session_id":c.session_id.as_str(),"token":c.token.as_str(),"seq_ack":self.seq_ack});
         event(&mut self.ws, 7, resume).await?;
         // The heartbeat ACK deadline also bounds a resume the server never answers.
@@ -598,41 +593,18 @@ impl<'a> Call<'a> {
         }
         if now >= self.next_report {
             let (video, rtx) = self.video_ssrc.unwrap_or((self.ssrc, self.ssrc));
-            let streams = [
-                (
-                    &self.audio_sender,
-                    &self.audio_sender,
-                    self.ssrc,
-                    Codec::Opus,
-                ),
-                (
-                    &self.video_sender,
-                    &self.video_sender,
-                    video,
-                    self.video_codec,
-                ),
-                (&self.rtx_sender, &self.video_sender, rtx, self.video_codec),
+            let audio_time = self.audio_sender.timestamp_at(now, Codec::Opus);
+            let video_time = self.video_sender.timestamp_at(now, self.video_codec);
+            let reports = [
+                self.audio_sender.report(self.ssrc, audio_time),
+                self.video_sender.report(video, video_time),
+                self.rtx_sender.report(rtx, video_time),
             ];
-            let reports: Vec<_> = streams
-                .into_iter()
-                .filter(|(sender, ..)| sender.packets != 0)
-                .map(|(sender, mapping, ssrc, codec)| {
-                    let elapsed = now.duration_since(mapping.last_media).as_micros()
-                        * u128::from(codec.clock())
-                        / 1_000_000;
-                    rtp::sender_report(
-                        ssrc,
-                        mapping.timestamp.wrapping_add(elapsed as u32),
-                        sender.packets,
-                        sender.octets,
-                    )
-                })
-                .collect();
-            if reports.is_empty() && self.cipher.is_some() {
+            if reports.iter().all(Option::is_none) && self.cipher.is_some() {
                 self.send_sealed(&rtp::receiver_report(self.ssrc), &[])
                     .await?;
             }
-            for report in reports {
+            for report in reports.into_iter().flatten() {
                 self.send_sealed(&report[..8], &[&report[8..]]).await?;
             }
             self.next_report = now + Duration::from_secs(5);
@@ -708,7 +680,7 @@ impl<'a> Call<'a> {
         // WebRTC rewrites SPS restrictions before DAVE decryption. Make
         // that edit before authentication so receivers leave the SPS intact.
         let plain = match frame.codec {
-            Codec::H264 => h264::normalize(&frame.data)?,
+            Codec::H264 => annex_b::normalize_h264(&frame.data)?,
             _ => Cow::Borrowed(frame.data.as_slice()),
         };
         // Encrypt the whole frame before adding any RTP descriptors.
@@ -716,10 +688,10 @@ impl<'a> Call<'a> {
         let data = mls.encrypt(frame.codec, &plain)?;
         if video {
             let limit = pacer::MAX_PAYLOAD;
-            let payloads = match frame.codec {
-                Codec::H265 => h265::payloads(data, limit)?,
-                Codec::Av1 => av1::payloads(data, frame.keyframe, limit)?,
-                _ => h264::payloads(data, limit)?,
+            let payloads = if frame.codec == Codec::Av1 {
+                av1::payloads(data, frame.keyframe, limit)?
+            } else {
+                annex_b::payloads(data, frame.codec, limit)?
             };
             let (pacer, _) = self.pacing.as_mut().ok_or("Video pacer missing")?;
             if !pacer.enqueue(
@@ -996,9 +968,7 @@ impl<'a> Call<'a> {
             }
             21 => {
                 let mls = self.mls.as_ref().ok_or("DAVE transition before session")?;
-                if version(d, "protocol_version", self.max_version)?
-                    != mls.session.protocol_version().get()
-                {
+                if version(d, "protocol_version")? != mls.session.protocol_version().get() {
                     return Err("Unprepared DAVE version change".into());
                 }
                 let transition = int(d, "transition_id")?;
@@ -1016,7 +986,7 @@ impl<'a> Call<'a> {
             }
             24 => {
                 self.mls.as_ref().ok_or("DAVE epoch before session")?;
-                let version = version(d, "protocol_version", self.max_version)?;
+                let version = version(d, "protocol_version")?;
                 if int::<u64>(d, "epoch")? != 1 {
                     return Err("DAVE version migration unsupported".into());
                 }
@@ -1116,7 +1086,7 @@ impl<'a> Call<'a> {
             // Advertise before MLS readiness so an official viewer can join.
             event(&mut self.ws, 12, json!({"audio_ssrc":self.ssrc,"video_ssrc":video,"rtx_ssrc":rtx,"streams":[{"type":"video","rid":"100","ssrc":video,"rtx_ssrc":rtx,"active":true,"quality":100,"max_bitrate":bitrate,"max_framerate":fps,"max_resolution":{"type":"fixed","width":width,"height":height}}]})).await?;
         }
-        let version = version(d, "dave_protocol_version", self.max_version)?;
+        let version = version(d, "dave_protocol_version")?;
         self.new_key_package(version).await
     }
 

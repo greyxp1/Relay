@@ -1,4 +1,7 @@
-use crate::{capture::Capture, transport::ReceivedFrame};
+use crate::{
+    capture::{launch, Capture},
+    transport::ReceivedFrame,
+};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSrc;
 use std::{
@@ -20,9 +23,16 @@ struct Speaker {
     voiced: Option<Instant>,
 }
 
-#[derive(Default)]
+impl Speaker {
+    fn detach(&self, pipeline: &gst::Pipeline, mixer: &gst::Element) {
+        let _ = self.bin.set_state(gst::State::Null);
+        self.bin.unlink(mixer);
+        mixer.release_request_pad(&self.pad);
+        let _ = pipeline.remove(&self.bin);
+    }
+}
+
 enum StreamPlayback {
-    #[default]
     Idle,
     Starting(JoinHandle<Result<StreamOutput, String>>),
     Playing(StreamOutput),
@@ -36,25 +46,19 @@ struct StreamOutput {
 
 impl StreamOutput {
     fn new(device: Option<&str>) -> Result<Self, String> {
-        let pipeline = gst::parse::launch(
+        let pipeline = launch(
             "appsrc name=input is-live=true do-timestamp=true format=time max-buffers=3 leaky-type=downstream caps=\"audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2\" ! pulsesink name=output async=false sync=false buffer-time=50000 latency-time=10000 stream-properties=props,node.name=relay-stream-playback,application.name=Relay",
-        )
-        .map_err(|e| e.to_string())?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| "Invalid stream audio pipeline")?;
-        let stream = Self {
-            input: pipeline
-                .by_name("input")
-                .unwrap()
-                .downcast::<AppSrc>()
-                .unwrap(),
-            pipeline,
-        };
-        stream
-            .pipeline
+        )?;
+        let input = pipeline
+            .by_name("input")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        pipeline
             .by_name("output")
             .unwrap()
             .set_property("device", device);
+        let stream = Self { input, pipeline };
         stream
             .pipeline
             .set_state(gst::State::Playing)
@@ -83,12 +87,9 @@ impl Playback {
     pub fn new(device: &str) -> Result<Self, String> {
         gst::init().map_err(|e| e.to_string())?;
         // Give loss notifications and decoding one packet's processing time before mixing.
-        let pipeline = gst::parse::launch(
+        let pipeline = launch(
             "audiomixer name=mix force-live=true ignore-inactive-pads=true min-upstream-latency=60000000 latency=20000000 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! volume name=volume ! audioconvert ! audioresample ! pulsesink name=output buffer-time=60000 latency-time=20000 stream-properties=props,node.name=relay-playback,application.name=Relay",
-        )
-        .map_err(|e| e.to_string())?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| "Invalid playback pipeline")?;
+        )?;
         let mixer = pipeline.by_name("mix").unwrap();
         let mut playback = Self {
             pipeline,
@@ -96,13 +97,11 @@ impl Playback {
             speakers: HashMap::new(),
             volumes: HashMap::new(),
             first: None,
-            stream: StreamPlayback::default(),
+            stream: StreamPlayback::Idle,
         };
         // Load and link the first decoder before RTP starts arriving.
         playback.first = Some(playback.create_speaker()?);
-        let selected = (!device.is_empty())
-            .then(|| Capture::audio_device(device, true))
-            .transpose()?;
+        let selected = output_device(device)?;
         playback
             .pipeline
             .by_name("output")
@@ -113,9 +112,7 @@ impl Playback {
     }
 
     pub fn set_device(&mut self, selected: &str) -> Result<(), String> {
-        let device = (!selected.is_empty())
-            .then(|| Capture::audio_device(selected, true))
-            .transpose()?;
+        let device = output_device(selected)?;
         self.pipeline
             .set_state(gst::State::Null)
             .map_err(|e| e.to_string())?;
@@ -168,13 +165,6 @@ impl Playback {
         }
     }
 
-    fn remove_speaker(&self, speaker: Speaker) {
-        let _ = speaker.bin.set_state(gst::State::Null);
-        speaker.bin.unlink(&self.mixer);
-        self.mixer.release_request_pad(&speaker.pad);
-        let _ = self.pipeline.remove(&speaker.bin);
-    }
-
     pub fn push(&mut self, frame: ReceivedFrame) -> Result<(), String> {
         let ReceivedFrame { user, ssrc, packet } = frame;
         if self
@@ -183,7 +173,7 @@ impl Playback {
             .is_some_and(|s| s.ssrc.is_some_and(|old| old != ssrc))
         {
             let speaker = self.speakers.remove(&user).unwrap();
-            self.remove_speaker(speaker);
+            speaker.detach(&self.pipeline, &self.mixer);
         }
         if !self.speakers.contains_key(&user) {
             if self.speakers.len() >= 128 {
@@ -223,11 +213,11 @@ impl Playback {
                 }));
             }
             StreamPlayback::Starting(start) if start.is_finished() => {
-                let result = start
-                    .await
-                    .map_err(|_| "Stream audio setup stopped".to_owned())
-                    .and_then(|result| result);
-                self.stream = StreamPlayback::Playing(result?);
+                let result = start.await;
+                // Later audio blocks must not poll a completed setup task after an error.
+                self.stream = StreamPlayback::Failed;
+                self.stream =
+                    StreamPlayback::Playing(result.map_err(|_| "Stream audio setup stopped")??);
             }
             _ => {}
         }
@@ -281,30 +271,32 @@ impl Playback {
     }
 
     pub fn speakers(&mut self) -> Vec<u64> {
-        let expired: Vec<_> = self
-            .speakers
-            .iter()
-            .filter(|(_, s)| s.seen.elapsed() > Duration::from_secs(30))
-            .map(|(user, _)| *user)
-            .collect();
-        for user in expired {
-            let speaker = self.speakers.remove(&user).unwrap();
-            self.remove_speaker(speaker);
-        }
-        let voiced = |s: &Speaker| {
-            s.voiced
+        let mut voiced = Vec::new();
+        self.speakers.retain(|user, speaker| {
+            if speaker.seen.elapsed() > Duration::from_secs(30) {
+                speaker.detach(&self.pipeline, &self.mixer);
+                return false;
+            }
+            if speaker
+                .voiced
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
-        };
-        self.speakers
-            .iter()
-            .filter(|(_, s)| voiced(s))
-            .map(|(user, _)| *user)
-            .collect()
+            {
+                voiced.push(*user);
+            }
+            true
+        });
+        voiced
     }
 
     pub fn error(&self) -> Option<String> {
         pipeline_error(&self.pipeline)
     }
+}
+
+fn output_device(selected: &str) -> Result<Option<String>, String> {
+    (!selected.is_empty())
+        .then(|| Capture::audio_device(selected, true))
+        .transpose()
 }
 
 fn pipeline_error(pipeline: &gst::Pipeline) -> Option<String> {
@@ -336,6 +328,6 @@ mod tests {
     fn speaker_bin_parses() {
         let playback = super::Playback::new("").unwrap();
         let speaker = playback.create_speaker().unwrap();
-        playback.remove_speaker(speaker);
+        speaker.detach(&playback.pipeline, &playback.mixer);
     }
 }

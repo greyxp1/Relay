@@ -1,10 +1,9 @@
-use crate::WebSocket;
 use crate::{
     capture::{Capture, ClockTime, Codec, Frame, ScreenSettings, VideoSettings},
-    dave::Identity,
     playback::{Playback, STREAM_AUDIO_BYTES},
-    transport::{self, Credentials, Mode},
+    transport::{self, Credentials, Identity, Mode},
 };
+use crate::{when_some, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -165,20 +164,6 @@ async fn prepare(quality: ScreenSettings, audio: bool) -> Result<Prepared, Strin
 
 type Picker = (String, Option<String>, JoinHandle<Result<Prepared, String>>);
 
-async fn preparing(task: &mut Option<Picker>) -> Result<Prepared, String> {
-    match task {
-        Some((_, _, task)) => task.await.map_err(|_| "Screen picker stopped".to_owned())?,
-        None => std::future::pending().await,
-    }
-}
-
-async fn preview(prepared: &mut Option<Prepared>) -> Option<Frame> {
-    match prepared {
-        Some(p) => p.frames.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
 async fn send(
     socket: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     message: Message,
@@ -195,7 +180,7 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
     let (finished, mut completions) =
         mpsc::channel::<(String, Option<Prepared>, Option<String>)>(16);
     let mut calls = HashMap::<String, Call>::new();
-    let mut identity: Option<(String, Zeroizing<String>, Identity)> = None;
+    let mut identity = None;
     let mut prepared: Option<Prepared> = None;
     let mut picker: Option<Picker> = None;
     let mut stream_audio = None;
@@ -218,14 +203,13 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                                     Some(_) => {}
                                     None => identity = Some((user.clone(), session.clone(), Identity::new(&user)?)),
                                 }
-                                let capture = match (streaming, prepared.take()) {
-                                    (false, kept) => { prepared = kept; None }
-                                    (true, Some(capture)) => Some(capture),
-                                    (true, None) => {
+                                let capture = if streaming {
+                                    let Some(capture) = prepared.take() else {
                                         send(&mut sending, text(json!({"op":"ended", "id":id, "error":"Select a screen before streaming"}))).await?;
                                         continue;
-                                    }
-                                };
+                                    };
+                                    Some(capture)
+                                } else { None };
                                 let credentials = Credentials {
                                     identity: identity.as_ref().unwrap().2.clone(),
                                     user_id: user, session_id: session, server_id: server, channel_id: channel, token, endpoint,
@@ -292,7 +276,8 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                     }
                     send(&mut sending, text(json!({"op":"ended", "id":id, "error":error, "recoverable":recoverable}))).await?;
                 }
-                result = preparing(&mut picker) => {
+                result = when_some(picker.as_mut().map(|(_, _, task)| task)) => {
+                    let result = result.unwrap_or_else(|_| Err("Screen picker stopped".into()));
                     let (id, replace, _) = picker.take().unwrap();
                     let error = match (result, replace) {
                         (Ok(value), Some(target)) => calls
@@ -305,9 +290,9 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                     };
                     send(&mut sending, text(json!({"op":"prepared", "id":id, "error":error}))).await?;
                 }
-                frame = preview(&mut prepared) => match (frame, &identity) {
-                    (Some(frame), Some((user, _, _))) => {
-                        let user = user.parse().map_err(|_| "Invalid user")?;
+                frame = when_some(prepared.as_mut().map(|p| p.frames.recv())) => match (frame, &identity) {
+                    (Some(frame), Some((_, _, identity))) => {
+                        let user = identity.user_id;
                         let _ = output.try_reserve().map(|permit| permit.send(preview_frame(user, &frame)));
                     }
                     (Some(_), None) => {}
@@ -351,35 +336,14 @@ async fn run(
 ) -> (Result<(), String>, Option<Prepared>) {
     let streaming = prepared.is_some();
     loop {
-        let outcome = {
-            let voice = controls.voice.clone();
-            let session = run_session(
-                id,
-                credentials.clone(),
-                &mut prepared,
-                voice,
-                &controls.keyframe,
-                &mut controls.stream_samples,
-                output,
-            );
-            tokio::select! {
-                result = session => Ok(result),
-                change = controls.capture.recv(), if streaming => Err(change),
-            }
-        };
-        let change = match outcome {
-            Ok(result) => {
-                let recoverable = result.is_err()
-                    && prepared
-                        .as_ref()
-                        .is_some_and(|p| p.capture.error().is_none())
-                    && !matches!(
-                        result.as_ref().map_err(String::as_str),
-                        Err("Capture ended" | "Browser connection closed")
-                    );
+        let change = tokio::select! {
+            result = run_session(id, &credentials, &mut prepared, controls.voice.clone(),
+                &controls.keyframe, &mut controls.stream_samples, output) => {
+                let recoverable = matches!(&result, Err(error) if error != "Capture ended" && error != "Browser connection closed")
+                    && prepared.as_ref().is_some_and(|p| p.capture.error().is_none());
                 return (result, prepared.filter(|_| recoverable));
             }
-            Err(change) => change,
+            change = controls.capture.recv(), if streaming => change,
         };
         match change {
             None => return (Err("Stream controls closed".into()), None),
@@ -392,13 +356,7 @@ async fn run(
                 let Ok(permit) = output.try_reserve() else {
                     return (Err("Browser playback stalled".into()), None);
                 };
-                permit.send(packet(
-                    4,
-                    0,
-                    credentials.user_id.parse().unwrap_or_default(),
-                    0,
-                    &[],
-                ));
+                permit.send(packet(4, 0, credentials.identity.user_id, 0, &[]));
                 prepared = Some(next);
             }
         }
@@ -407,7 +365,7 @@ async fn run(
 
 async fn run_session(
     id: &str,
-    credentials: Credentials,
+    credentials: &Credentials,
     prepared: &mut Option<Prepared>,
     mut settings: watch::Receiver<Voice>,
     keyframe: &watch::Sender<()>,
@@ -415,9 +373,6 @@ async fn run_session(
     output: &mpsc::Sender<Message>,
 ) -> Result<(), String> {
     let (status_tx, mut status_rx) = watch::channel(transport::Status::default());
-    let report = move |status| {
-        status_tx.send_if_modified(|previous| std::mem::replace(previous, status) != status);
-    };
     let mut current = settings.borrow_and_update().clone();
     let (received, mut frames) = mpsc::channel(16);
     let (codec_tx, mut codec_rx) =
@@ -425,7 +380,7 @@ async fn run_session(
     let (keyframe_tx, mut keyframe_rx) = mpsc::channel(1);
     let (voice_tx, voice_rx) = watch::channel(!current.mute && !current.deaf);
     let (send, input) = mpsc::channel(4);
-    let user: u64 = credentials.user_id.parse().map_err(|_| "Invalid user")?;
+    let user = credentials.identity.user_id;
     let mut voice_capture = None;
     let mut audio_capture = None;
     let mut playback = None;
@@ -437,10 +392,9 @@ async fn run_session(
         } else {
             None
         };
-        let codecs = p.codecs.clone();
         Mode::GoLive {
             settings: p.video,
-            codecs,
+            codecs: p.codecs.clone(),
             codec: codec_tx,
             video: input,
             audio,
@@ -480,7 +434,7 @@ async fn run_session(
         }
     };
     let streaming = matches!(&mode, Mode::GoLive { .. });
-    let transport = transport::run(credentials, mode, report);
+    let transport = transport::run(credentials, mode, status_tx);
     tokio::pin!(transport);
     let started = Instant::now();
     let mut offset = ClockTime::ZERO;
