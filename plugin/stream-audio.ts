@@ -19,10 +19,15 @@ class StreamAudio extends AudioWorkletProcessor {
       this.offset = 0
       return true
     }
-    for (let frame = 0; frame < left.length; frame++) {
-      this.samples[this.offset++] = left[frame]
-      this.samples[this.offset++] = right[frame]
-      if (this.offset === this.samples.length) {
+    for (let frame = 0; frame < left.length;) {
+      const end = Math.min(left.length, frame + (this.samples.length - this.offset) / 2)
+      let dst = this.offset
+      for (; frame < end; frame++) {
+        this.samples[dst++] = left[frame]
+        this.samples[dst++] = right[frame]
+      }
+      this.offset = dst
+      if (dst === this.samples.length) {
         this.output.postMessage(this.samples.buffer, [this.samples.buffer])
         this.samples = new Float32Array(1024)
         this.offset = 0
