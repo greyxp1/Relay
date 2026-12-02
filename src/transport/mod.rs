@@ -251,7 +251,7 @@ struct Call<'a> {
     status: Status,
     status_tx: watch::Sender<Status>,
     ws: Socket,
-    resuming: bool,
+    resume_deadline: Option<Instant>,
     // Signaling and MLS.
     users: BTreeSet<String>,
     ssrc_users: BTreeMap<u32, u64>,
@@ -345,7 +345,7 @@ impl<'a> Call<'a> {
             status,
             status_tx,
             ws,
-            resuming: false,
+            resume_deadline: None,
             ssrc_users: BTreeMap::new(),
             mls: None,
             external: None,
@@ -420,15 +420,14 @@ impl<'a> Call<'a> {
     /// UDP media, transport keys and DAVE state carry over, and Discord replays
     /// messages after `seq_ack`. A second drop before Resumed ends the call.
     async fn resume(&mut self) -> Result<(), String> {
-        if self.resuming || self.udp.is_none() {
+        if self.resume_deadline.is_some() || self.udp.is_none() {
             return Err("Voice websocket disconnected".into());
         }
-        self.resuming = true;
         self.ws = open(&self.credentials.endpoint).await?;
         let c = self.credentials;
         let resume = json!({"server_id":c.server_id,"session_id":c.session_id.as_str(),"token":c.token.as_str(),"seq_ack":self.seq_ack});
         event(&mut self.ws, 7, resume).await?;
-        // The heartbeat ACK deadline also bounds a resume the server never answers.
+        self.resume_deadline = Some(Instant::now() + DEADLINE);
         self.ack = None;
         self.next_heartbeat = Instant::now();
         Ok(())
@@ -559,6 +558,9 @@ impl<'a> Call<'a> {
 
     async fn tick(&mut self) -> Result<(), String> {
         let now = Instant::now();
+        if self.resume_deadline.is_some_and(|deadline| now >= deadline) {
+            return Err("Voice websocket resume timed out".into());
+        }
         if self.users.len() == 1
             && self
                 .mls
@@ -902,7 +904,7 @@ impl<'a> Call<'a> {
         let d = &payload["d"];
         match int::<u64>(&payload, "op")? {
             8 => {
-                if self.heartbeat.is_some() && !self.resuming {
+                if self.heartbeat.is_some() && self.resume_deadline.is_none() {
                     return Err("Duplicate voice Hello".into());
                 }
                 let interval = d["heartbeat_interval"]
@@ -922,7 +924,7 @@ impl<'a> Call<'a> {
                     self.report();
                 }
             }
-            9 => self.resuming = false,
+            9 => self.resume_deadline = None,
             14 if self.pacing.is_some() => {
                 if d["video_codec"].is_string() {
                     self.select_codec(d["video_codec"].as_str())?;
