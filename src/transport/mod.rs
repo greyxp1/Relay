@@ -1,6 +1,7 @@
 //! Discord v8 UDP voice and bounded video transport. Call on a current-thread Tokio
 //! runtime (or LocalSet). Native DAVE handles never cross a thread boundary.
-//! No microphone, desktop, pipeline URL, or reconnect is implicit.
+//! No microphone, desktop or pipeline URL is implicit. A dropped voice websocket resumes
+//! the established session before the call ends.
 use crate::{
     capture::{self, Codec},
     dave,
@@ -152,6 +153,17 @@ fn version(v: &Value, key: &str, max: u16) -> Result<u16, String> {
         .filter(|value| (1..=max).contains(value))
         .ok_or_else(|| "Unsupported DAVE version, plaintext forbidden".into())
 }
+async fn open(value: &str) -> Result<Socket, String> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(1024 * 1024))
+        .max_frame_size(Some(1024 * 1024));
+    let connection = connect_async_with_config(endpoint(value)?, Some(config), false);
+    let (ws, _) = time::timeout(Duration::from_secs(15), connection)
+        .await
+        .map_err(|_| "Voice websocket connection timed out")?
+        .map_err(|_| "Voice websocket connection failed")?;
+    Ok(ws)
+}
 fn endpoint(value: &str) -> Result<String, String> {
     // Gateway supplies a host[:port], never an arbitrary application URL.
     let (host, port) = value
@@ -238,12 +250,12 @@ impl Sender {
 
 struct Call<'a> {
     mode: Mode,
-    identity: dave::Identity,
-    user_id: String,
+    credentials: Credentials,
     max_version: u16,
     status: Status,
     on_status: &'a mut dyn FnMut(Status),
     ws: Socket,
+    resuming: bool,
     // Signaling and MLS.
     users: BTreeSet<String>,
     ssrc_users: BTreeMap<u32, u64>,
@@ -319,14 +331,7 @@ impl<'a> Call<'a> {
             return Err("Invalid voice credentials".into());
         }
         let max_version = davey::DAVE_PROTOCOL_VERSION;
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(1024 * 1024))
-            .max_frame_size(Some(1024 * 1024));
-        let connection = connect_async_with_config(endpoint(&c.endpoint)?, Some(config), false);
-        let (mut ws, _) = time::timeout(Duration::from_secs(15), connection)
-            .await
-            .map_err(|_| "Voice websocket connection timed out")?
-            .map_err(|_| "Voice websocket connection failed")?;
+        let mut ws = open(&c.endpoint).await?;
         let mut identify = json!({"server_id":c.server_id,"channel_id":c.channel_id,"user_id":c.user_id,"session_id":c.session_id.as_str(),"token":c.token.as_str(),"max_dave_protocol_version":max_version,"video":true});
         if video {
             identify["streams"] = json!([{"type":"screen","rid":"100","quality":100}]);
@@ -340,13 +345,13 @@ impl<'a> Call<'a> {
         let now = Instant::now();
         Ok(Self {
             mode,
-            identity: c.identity,
             users: BTreeSet::from([c.user_id.clone()]),
-            user_id: c.user_id,
+            credentials: c,
             max_version,
             status,
             on_status,
             ws,
+            resuming: false,
             ssrc_users: BTreeMap::new(),
             mls: None,
             external: None,
@@ -398,10 +403,16 @@ impl<'a> Call<'a> {
                     let size = size.map_err(|_| "Voice UDP receive failed")?;
                     self.on_udp(&mut buffer[..size]).await?;
                 }
-                message = self.ws.next() => {
-                    let message = message.ok_or("Voice websocket ended")?.map_err(|_| "Voice websocket receive failed")?;
-                    self.on_message(message).await?;
-                    self.update_ready().await?;
+                message = self.ws.next() => match message {
+                    // 4015 means the voice server crashed. Other 4xxx codes end the session.
+                    Some(Ok(Message::Close(Some(frame)))) if !matches!(u16::from(frame.code), 1000..=3999 | 4015) => {
+                        return Err("Voice websocket closed".into());
+                    }
+                    Some(Ok(message)) if !message.is_close() => {
+                        self.on_message(message).await?;
+                        self.update_ready().await?;
+                    }
+                    _ => self.resume().await?,
                 }
             }
         }
@@ -409,6 +420,23 @@ impl<'a> Call<'a> {
 
     fn report(&mut self) {
         (self.on_status)(self.status);
+    }
+
+    /// UDP media, transport keys and DAVE state carry over, and Discord replays
+    /// messages after `seq_ack`. A second drop before Resumed ends the call.
+    async fn resume(&mut self) -> Result<(), String> {
+        if self.resuming || self.udp.is_none() {
+            return Err("Voice websocket disconnected".into());
+        }
+        self.resuming = true;
+        self.ws = open(&self.credentials.endpoint).await?;
+        let c = &self.credentials;
+        let resume = json!({"server_id":c.server_id,"session_id":c.session_id.as_str(),"token":c.token.as_str(),"seq_ack":self.seq_ack});
+        event(&mut self.ws, 7, resume).await?;
+        // The heartbeat ACK deadline also bounds a resume the server never answers.
+        self.ack = None;
+        self.next_heartbeat = Instant::now();
+        Ok(())
     }
 
     fn media_ready(&self) -> bool {
@@ -890,7 +918,6 @@ impl<'a> Call<'a> {
             Message::Text(text) => self.on_text(&text).await,
             Message::Binary(bytes) => self.on_binary(&bytes).await,
             Message::Ping(bytes) => send(&mut self.ws, Message::Pong(bytes)).await,
-            Message::Close(_) => Err("Voice websocket closed".into()),
             _ => Ok(()),
         }
     }
@@ -903,7 +930,7 @@ impl<'a> Call<'a> {
         let d = &payload["d"];
         match int::<u64>(&payload, "op")? {
             8 => {
-                if self.heartbeat.is_some() {
+                if self.heartbeat.is_some() && !self.resuming {
                     return Err("Duplicate voice Hello".into());
                 }
                 let interval = d["heartbeat_interval"]
@@ -923,6 +950,7 @@ impl<'a> Call<'a> {
                     self.report();
                 }
             }
+            9 => self.resuming = false,
             14 if self.pacing.is_some() => {
                 if d["video_codec"].is_string() {
                     self.select_codec(d["video_codec"].as_str())?;
@@ -945,7 +973,7 @@ impl<'a> Call<'a> {
             }
             13 => {
                 let user = id(&d["user_id"])?;
-                if user == self.user_id {
+                if user == self.credentials.user_id {
                     return Err("Local voice user disconnected".into());
                 }
                 self.users.remove(&user);
@@ -1100,7 +1128,7 @@ impl<'a> Call<'a> {
             .as_ref()
             .map_or(0, |mls| mls.generation.wrapping_add(1));
         let mut mls = Mls::new(
-            &self.identity,
+            &self.credentials.identity,
             self.group,
             version,
             self.external.as_deref(),

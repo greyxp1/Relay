@@ -494,7 +494,7 @@ const plugin = definePlugin({
             send({ op: "reconnect", id: existing.id, endpoint: endpoint.replace(/^wss?:\/\//, "").replace(/\/$/, ""), token });
             return;
         }
-        this.disconnect(rtc, !!(existing?.ended && rtc.isStreamSender() && !rtc._destroyed));
+        this.disconnect(rtc, !!(existing && !rtc._destroyed));
         if (rtc._destroyed) return;
         rtc._cancelReconnect();
         rtc._cleanupSocket();
@@ -517,21 +517,22 @@ const plugin = definePlugin({
             if (active && connections.get(rtc) === connection) fail(error.message);
         });
     },
-    disconnect(rtc: RTC, keepCapture = false) {
+    // Reconnecting an ended connection keeps its capture, screens and streams.
+    disconnect(rtc: RTC, reconnecting = false) {
         const connection = connections.get(rtc);
         if (!connection) return;
         if (!connection.ended) send({ op: "stop", id: connection.id });
         connections.delete(rtc);
-        if (rtc.isStreamSender() && !keepCapture) endCapture();
-        if (connection.owner && !keepCapture) {
+        if (reconnecting) return;
+        if (rtc.isStreamSender()) endCapture();
+        if (connection.owner) {
             playback?.removeScreen(connection.owner);
             const screen = screens.get(connection.owner);
             if (screen) { registry.remove(screen.id); screen.stream.getTracks().forEach(t => t.stop()); screens.delete(connection.owner); }
-        }
-        if (!connection.owner) {
+        } else {
             for (const child of [...connections.values()]) this.disconnect(child.rtc);
         }
-        if (!connections.size && !keepCapture) closePlayback();
+        if (!connections.size) closePlayback();
     },
     start() {
         active = true;
