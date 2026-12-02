@@ -247,7 +247,8 @@ function syncVoice() {
 }
 
 async function nativeCapture(options?: DisplayMediaStreamOptions): Promise<MediaStream> {
-    if (!plugin.captures()) {
+    const current = playback;
+    if (!current || !plugin.captures()) {
         return originalCapture.call(navigator.mediaDevices, options);
     }
     if (preparing) throw new DOMException("A screen picker is already open", "InvalidStateError");
@@ -255,7 +256,8 @@ async function nativeCapture(options?: DisplayMediaStreamOptions): Promise<Media
     const initial = { ...getShareQuality(), autoShare: settings.store.autoShare };
     const interactive = !automaticCapture;
     const { autoShare, ...quality } = interactive ? await selectShare(initial, !!changing) : initial;
-    const current = await ensurePlayback();
+    if (playback !== current || current.closed || !plugin.captures()) throw new DOMException("Voice disconnected", "AbortError");
+    if (preparing) throw new DOMException("A screen picker is already open", "InvalidStateError");
     if (quality.audio) current.requireStreamIsolation();
     const id = crypto.randomUUID();
     await new Promise<void>((resolve, reject) => {
@@ -492,11 +494,11 @@ const plugin = definePlugin({
         rtc.endpoint = endpoint;
         rtc.token = token;
         if (!endpoint || !token) { rtc.setState("AWAITING_ENDPOINT"); return; }
-        const host = endpoint.replace(/^wss?:\/\//, "").replace(/\/$/, "");
+        const host = (value: string) => value.replace(/^wss?:\/\//, "").replace(/\/$/, "");
         if (resume) {
             existing.ready = false;
             rtc.setState("RTC_CONNECTING");
-            send({ op: "reconnect", id: existing.id, endpoint: host, token });
+            send({ op: "reconnect", id: existing.id, endpoint: host(endpoint), token });
             return;
         }
         const owner = rtc.context === "stream" ? rtc.getExtraConnectionOptions().streamUserId : undefined;
@@ -505,9 +507,9 @@ const plugin = definePlugin({
         rtc._mediaEngineConnectionId = connection.id;
         rtc.setState("RTC_CONNECTING");
         ensurePlayback().then(current => {
-            if (!active || connections.get(rtc) !== connection || playback !== current) return;
+            if (!active || connections.get(rtc) !== connection || playback !== current || !rtc.endpoint || !rtc.token) return;
             send({ op: "connect", id: connection.id, user: rtc.userId, session: rtc.sessionId,
-                server: rtc.trueServerId, channel: rtc.trueChannelId, endpoint: host, token,
+                server: rtc.trueServerId, channel: rtc.trueChannelId, endpoint: host(rtc.endpoint), token: rtc.token,
                 sending: rtc.isStreamSender(), ...voiceState() });
             syncVoice();
         }).catch(error => {

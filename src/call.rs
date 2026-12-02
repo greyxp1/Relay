@@ -178,7 +178,7 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
     let (mut sending, mut incoming) = socket.split();
     let (output, mut outgoing) = mpsc::channel(64);
     let (finished, mut completions) =
-        mpsc::channel::<(String, Option<Prepared>, Option<String>)>(16);
+        mpsc::channel::<(String, tokio::task::Id, Option<Prepared>, Option<String>)>(16);
     let mut calls = HashMap::<String, Call>::new();
     let mut identity = None;
     let mut prepared: Option<Prepared> = None;
@@ -229,14 +229,14 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                                     if let Some(error) = &error {
                                         eprintln!("Call {call_id} ended: {error}");
                                     }
-                                    let _ = finished.send((call_id, recovered, error)).await;
+                                    let _ = finished.send((call_id, tokio::task::id(), recovered, error)).await;
                                 });
                                 calls.insert(id, Call { task, voice, keyframe, capture: streaming.then_some(replacement) });
                             }
                             Command::Stop { id } => { calls.remove(&id); }
                             Command::Reconnect { id, endpoint, token } => {
                                 if let Some(capture) = calls.get(&id).and_then(|call| call.capture.as_ref()) {
-                                    let _ = capture.try_send(CaptureChange::Reconnect { endpoint, token });
+                                    let _ = capture.send(CaptureChange::Reconnect { endpoint, token }).await;
                                 }
                             }
                             Command::Voice { id, voice } => {
@@ -267,9 +267,10 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                     _ => {},
                 },
                 Some(message) = outgoing.recv() => send(&mut sending, message).await?,
-                Some((id, recovered, error)) = completions.recv() => {
+                Some((id, task, recovered, error)) = completions.recv() => {
+                    if calls.get(&id).is_none_or(|call| call.task.id() != task) { continue; }
                     calls.remove(&id);
-                    let recoverable = recovered.is_some() && prepared.is_none();
+                    let recoverable = recovered.is_some() && prepared.is_none() && picker.is_none();
                     if let Some(mut recovered) = recovered.filter(|_| recoverable) {
                         recovered.expires = Instant::now() + Duration::from_secs(60);
                         prepared = Some(recovered);
@@ -280,11 +281,13 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                     let result = result.unwrap_or_else(|_| Err("Screen picker stopped".into()));
                     let (id, replace, _) = picker.take().unwrap();
                     let error = match (result, replace) {
-                        (Ok(value), Some(target)) => calls
-                            .get(&target)
-                            .and_then(|call| call.capture.as_ref()?.try_send(CaptureChange::Prepared(value)).ok())
-                            .is_none()
-                            .then(|| "Stream ended before the source changed".to_owned()),
+                        (Ok(value), Some(target)) => {
+                            let delivered = match calls.get(&target).and_then(|call| call.capture.as_ref()) {
+                                Some(capture) => capture.send(CaptureChange::Prepared(value)).await.is_ok(),
+                                None => false,
+                            };
+                            (!delivered).then(|| "Stream ended before the source changed".to_owned())
+                        }
                         (Ok(value), None) => { prepared = Some(value); None }
                         (Err(error), _) => Some(error),
                     };
@@ -303,7 +306,7 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                         .or_else(|| (p.expires <= Instant::now()).then(|| "Screen selection expired".into())));
                     if let Some(error) = capture_error {
                         prepared = None;
-                        let _ = output.try_send(text(json!({"op":"captureEnded", "error":error})));
+                        send(&mut sending, text(json!({"op":"captureEnded", "error":error}))).await?;
                     }
                 }
             }
@@ -353,10 +356,6 @@ async fn run(
             }
             // The Discord stream stays open while its media session adopts the new source and quality.
             Some(CaptureChange::Prepared(next)) => {
-                let Ok(permit) = output.try_reserve() else {
-                    return (Err("Browser playback stalled".into()), None);
-                };
-                permit.send(packet(4, 0, credentials.identity.user_id, 0, &[]));
                 prepared = Some(next);
             }
         }
@@ -385,6 +384,11 @@ async fn run_session(
     let mut audio_capture = None;
     let mut playback = None;
     let mode = if let Some(p) = prepared.as_ref() {
+        output
+            .send(packet(4, 0, user, 0, &[]))
+            .await
+            .map_err(|_| "Browser connection closed")?;
+        let _ = p.capture.request_keyframe();
         let audio = if p.audio {
             let (capture, input) = Capture::share_audio().await?;
             audio_capture = Some(capture);
@@ -471,9 +475,7 @@ async fn run_session(
                     capture.set_video_bitrate(bitrate)?;
                 }
                 let state = text(json!({"op":"state", "id":id, "ready":status.transport_ready, "ping":status.ping}));
-                if let Err(mpsc::error::TrySendError::Closed(_)) = output.try_send(state) {
-                    return Err("Browser connection closed".into());
-                }
+                output.send(state).await.map_err(|_| "Browser connection closed")?;
             }
             changed = settings.changed(), if !streaming => {
                 changed.map_err(|_| "Voice controls closed")?;
@@ -519,6 +521,7 @@ async fn run_session(
             frame = capture_frames.recv(), if pending_frame.is_none() => {
                 let mut frame = frame.ok_or("Capture ended")?;
                 if streaming {
+                    if frame.codec != *codec_rx.borrow() { continue; }
                     if !preview_waiting || frame.keyframe {
                         preview_waiting = !preview(&frame);
                         if preview_waiting { let _ = capture.request_keyframe(); }
@@ -543,12 +546,15 @@ async fn run_session(
             Ok(()) = codec_rx.changed(), if streaming => {
                 pending_frame = None;
                 let codec = *codec_rx.borrow_and_update();
-                capture.set_codec(codec)?;
+                if let Err(error) = capture.set_codec(codec) {
+                    prepared.take();
+                    return Err(error);
+                }
                 if let Some(p) = prepared.as_mut() {
                     p.video.codec = codec;
                 }
                 preview_waiting = true;
-                let _ = output.try_reserve().map(|permit| permit.send(packet(4, 0, user, 0, &[])));
+                output.send(packet(4, 0, user, 0, &[])).await.map_err(|_| "Browser connection closed")?;
             }
             Ok(()) = recovery_requests.changed(), if streaming => {
                 preview_waiting = true;
@@ -556,7 +562,11 @@ async fn run_session(
             }
             Some(()) = keyframe_rx.recv(), if streaming => { let _ = capture.request_keyframe(); }
             _ = tick.tick() => {
-                if let Some(error) = capture.error().or_else(|| audio_capture.as_ref().and_then(Capture::error)) {
+                if let Some(error) = capture.error() {
+                    prepared.take();
+                    return Err(error);
+                }
+                if let Some(error) = audio_capture.as_ref().and_then(Capture::error) {
                     return Err(error);
                 }
                 if let Some(native) = playback.as_mut() {
