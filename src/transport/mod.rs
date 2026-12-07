@@ -166,16 +166,23 @@ async fn open(value: &str) -> Result<Socket, String> {
     Ok(ws)
 }
 fn endpoint(value: &str) -> Result<String, String> {
-    // Gateway supplies a host[:port], never an arbitrary application URL.
-    let (host, port) = value
+    // Gateway supplies host[:port][/channel_id], never an arbitrary URL.
+    let (authority, channel) = value
+        .split_once('/')
+        .map_or((value, None), |(host, path)| (host, Some(path)));
+    let (host, port) = authority
         .split_once(':')
-        .map_or((value, None), |(h, p)| (h, Some(p)));
+        .map_or((authority, None), |(h, p)| (h, Some(p)));
     if host.len() > 253
         || !host.ends_with(".discord.media")
         || !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        || port.is_some_and(|p| p.parse::<u16>().ok().filter(|p| *p != 0).is_none())
+        || port.is_some_and(|p| {
+            !p.bytes().all(|b| b.is_ascii_digit())
+                || p.parse::<u16>().ok().filter(|p| *p != 0).is_none()
+        })
+        || channel.is_some_and(|path| !valid_id(path))
     {
         return Err("Invalid Discord voice endpoint".into());
     }
