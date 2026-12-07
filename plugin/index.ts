@@ -6,7 +6,7 @@
 import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType } from "@utils/types";
 import { find, findByCodeLazy } from "@webpack";
-import { ChannelActions, ChannelStore, FluxDispatcher, MediaEngineStore, React, RTCConnectionStore, SelectedChannelStore, showToast, UserStore, VoiceStateStore } from "@webpack/common";
+import { ApplicationStreamingStore, ChannelActions, ChannelStore, FluxDispatcher, MediaEngineStore, React, RTCConnectionStore, SelectedChannelStore, showToast, UserStore, VoiceStateStore } from "@webpack/common";
 import { BrowserPlayback, type StreamOutput } from "./playback";
 import { closeShareDialog, getShareQuality, RelaySettings, saveShareQuality, selectShare } from "./share";
 import workerSource from "file://audio-bridge.js";
@@ -21,6 +21,7 @@ type RTC = {
     trueChannelId: string;
     trueServerId: string;
     context: string;
+    state: string;
     endpoint: string | null;
     token: string | null;
     _channelId: string;
@@ -28,6 +29,8 @@ type RTC = {
     _destroyed: boolean;
     _connectCompletedTime: number;
     _mediaEngineConnectionId: string | null;
+    _connection: { pc: RTCPeerConnection; assignedStreams?: Map<string, { ssrc: number }> } | null;
+    _goLiveQualityManager?: { stopStream(): void; update(): void };
     _hasEverConnected: boolean;
     _connecting: boolean;
     _backoff: { succeed(): void };
@@ -44,6 +47,7 @@ type RTC = {
 
 type Connection = { id: string; rtc: RTC; owner?: string; source?: string; ready: boolean; started: boolean; ended?: boolean };
 type Screen = { stream: MediaStream; id: string };
+type Watch = { ssrc: number; recovering: boolean; timer?: ReturnType<typeof setTimeout> };
 
 const settings = definePluginSettings({
     autoShare: { type: OptionType.BOOLEAN, description: "Start sharing with saved settings when joining voice", hidden: true, default: false },
@@ -54,6 +58,7 @@ const stopStream = findByCodeLazy('type:"STREAM_STOP"');
 const startStream = findByCodeLazy('type:"STREAM_START"');
 const screens = new Map<string, Screen>();
 const streamOutputs = new Set<StreamOutput>();
+const watched = new Map<RTC, Watch>();
 let playback: BrowserPlayback | undefined;
 let starting: Promise<BrowserPlayback> | undefined;
 let active = false;
@@ -289,6 +294,49 @@ async function nativeCapture(options?: DisplayMediaStreamOptions): Promise<Media
     return stream;
 }
 
+function receiveStats(report: RTCStatsReport, track?: MediaStreamTrack) {
+    let bytes = 0, packets = 0, video = 0;
+    report.forEach(stat => {
+        if (stat.type === "transport") { bytes += stat.bytesReceived ?? 0; packets += stat.packetsReceived ?? 0; }
+        else if (stat.type === "inbound-rtp" && stat.trackIdentifier === track?.id) video = stat.packetsReceived ?? 0;
+    });
+    return { bytes, packets, video };
+}
+// Discord's browser receiver sometimes gets no video on the MID created when a watched stream resumes.
+// Requesting the stream again assigns a fresh MID, which recovers it like another resume does.
+async function checkStream(rtc: RTC, watch: Watch) {
+    const { ssrc, timer } = watch;
+    const retry = !watch.recovering;
+    watch.recovering = false;
+    const connection = rtc._connection;
+    const assigned = connection?.assignedStreams;
+    if (!assigned) return;
+    const stall = () => {
+        if (watched.get(rtc) !== watch || watch.timer !== timer || rtc._connection !== connection || rtc.state !== "RTC_CONNECTED"
+            || document.hidden || (ApplicationStreamingStore.getActiveStreamForStreamKey(rtc.getMediaStreamKey()) as { state?: string } | null)?.state === "PAUSED") return;
+        const mid = [...assigned].find(([, stream]) => stream.ssrc === ssrc)?.[0];
+        const track = connection.pc.getTransceivers().find(transceiver => transceiver.mid === mid)?.receiver.track;
+        if (!track || track.muted) return { mid, track };
+    };
+    if (!stall()) return;
+    const before = receiveStats(await connection.pc.getStats());
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const report = await connection.pc.getStats();
+    const stalled = stall();
+    if (!stalled) return;
+    const after = receiveStats(report, stalled.track);
+    const bytes = after.bytes - before.bytes, packets = after.packets - before.packets;
+    console.warn(`[Relay] Watched stream video stalled${retry ? ", requesting it again" : " after recovery"}`, { mid: stalled.mid, ssrc,
+        transportBytes: bytes, transportPackets: packets, avgPacketBytes: packets && Math.round(bytes / packets),
+        inboundVideoPackets: after.video, trackMuted: stalled.track?.muted });
+    const manager = rtc._goLiveQualityManager;
+    if (!retry || !manager) return;
+    manager.stopStream();
+    watch.recovering = true;
+    // Discord's request state decides whether the stream should resume, even if the tab was hidden meanwhile.
+    setTimeout(() => { if (!rtc._destroyed) manager.update(); }, 1000);
+}
+
 function endCapture() {
     const track = captureTrack;
     captureTrack = undefined;
@@ -322,6 +370,10 @@ const plugin = definePlugin({
         replacement: [
             { match: /connect\((\i),(\i)\)\{/, replace: "connect($1,$2){if($self.handles(this))return $self.connect(this,$1,$2);" },
             { match: /destroy\(\)\{(?=if\(this\.logger\.info\("Destroy RTCConnection"\))/, replace: "destroy(){$self.disconnect(this);" },
+            {
+                match: /(_goLiveQualityManager\.on\(\i\.\i,\(\i,\i,(\i)\)=>\{this\._connection\?\.createUser\(\i,\i,\2\))/,
+                replace: "$1,$self.watchStream(this,$2)",
+            },
             { match: /reconnect=\(\)=>\{/, replace: "reconnect=()=>{if($self.owns(this))return $self.connect(this,this.endpoint?.replace(/^wss?:\\/\\//,'').replace(/\\/$/,''),this.token);" },
         ],
     }, {
@@ -487,6 +539,17 @@ const plugin = definePlugin({
     captures() { return this.usesNativeVoice() && [...connections.values()].some(connection => !connection.owner && connection.ready); },
     handles(rtc: RTC) { return this.usesNativeVoice() && (rtc.context === "default" || rtc.isStreamSender()); },
     owns(rtc: RTC) { return connections.has(rtc); },
+    watchStream(rtc: RTC, ssrcs: number[]) {
+        if (!active || rtc.isStreamSender()) return;
+        const watch = watched.get(rtc) ?? { ssrc: 0, recovering: false };
+        const ssrc = ssrcs[0] ?? 0;
+        watched.set(rtc, watch);
+        if (!ssrc) watch.recovering = false;
+        if (watch.ssrc === ssrc) return;
+        clearTimeout(watch.timer);
+        watch.ssrc = ssrc;
+        watch.timer = ssrc ? setTimeout(() => checkStream(rtc, watch).catch(() => {}), 4000) : undefined;
+    },
     connect(rtc: RTC, endpoint: string | null, token: string | null) {
         const existing = connections.get(rtc);
         const resume = existing && !existing.ended && rtc.isStreamSender() && endpoint && token && !rtc._destroyed;
@@ -522,6 +585,8 @@ const plugin = definePlugin({
     },
     // Reconnecting an ended connection keeps its capture, screens and streams.
     disconnect(rtc: RTC, reconnecting = false) {
+        clearTimeout(watched.get(rtc)?.timer);
+        watched.delete(rtc);
         const connection = connections.get(rtc);
         if (!connection) return;
         if (!connection.ended) send({ op: "stop", id: connection.id });
@@ -567,6 +632,8 @@ const plugin = definePlugin({
         connections.clear();
         closePlayback();
         streamOutputs.clear();
+        for (const watch of watched.values()) clearTimeout(watch.timer);
+        watched.clear();
     },
 });
 
