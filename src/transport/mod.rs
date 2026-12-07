@@ -262,6 +262,7 @@ struct Call<'a> {
     // Signaling and MLS.
     users: BTreeSet<String>,
     ssrc_users: BTreeMap<u32, u64>,
+    unmapped_ssrcs: BTreeSet<u32>,
     mls: Option<Mls>,
     external: Option<Vec<u8>>,
     group: u64,
@@ -354,6 +355,7 @@ impl<'a> Call<'a> {
             ws,
             resume_deadline: None,
             ssrc_users: BTreeMap::new(),
+            unmapped_ssrcs: BTreeSet::new(),
             mls: None,
             external: None,
             group,
@@ -765,7 +767,13 @@ impl<'a> Call<'a> {
             return Ok(());
         };
         let ssrc = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
-        let (Some(&user), Some(mls)) = (self.ssrc_users.get(&ssrc), self.mls.as_mut()) else {
+        let Some(&user) = self.ssrc_users.get(&ssrc) else {
+            if self.unmapped_ssrcs.insert(ssrc) {
+                eprintln!("Dropping audio from unmapped SSRC {ssrc}");
+            }
+            return Ok(());
+        };
+        let Some(mls) = self.mls.as_mut() else {
             return Ok(());
         };
         // Playback receives a plain RTP header without extensions or padding.
@@ -962,18 +970,10 @@ impl<'a> Call<'a> {
                 self.ssrc_users.retain(|_, u| *u != user);
             }
             15 => self.on_sink_wants(d)?,
-            5 => {
-                let user = id(&d["user_id"])?;
-                if !self.users.contains(&user) {
-                    return Err("Unrecognized speaking user".into());
-                }
-                let remote = int(d, "ssrc")?;
-                let user = user.parse::<u64>().map_err(|_| "Malformed voice user ID")?;
-                self.ssrc_users.retain(|_, u| *u != user);
-                if remote == self.ssrc || self.ssrc_users.contains_key(&remote) {
-                    return Err("Conflicting voice SSRC".into());
-                }
-                self.ssrc_users.insert(remote, user);
+            5 => self.map_ssrc(d, int(d, "ssrc")?)?,
+            // Users already in the call may announce their audio SSRC only here.
+            12 if d["audio_ssrc"].as_u64().is_some_and(|ssrc| ssrc != 0) => {
+                self.map_ssrc(d, int(d, "audio_ssrc")?)?
             }
             21 => {
                 let mls = self.mls.as_ref().ok_or("DAVE transition before session")?;
@@ -1003,6 +1003,21 @@ impl<'a> Call<'a> {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn map_ssrc(&mut self, d: &Value, remote: u32) -> Result<(), String> {
+        let user = id(&d["user_id"])?;
+        if !self.users.contains(&user) {
+            return Err("Unrecognized speaking user".into());
+        }
+        let user = user.parse::<u64>().map_err(|_| "Malformed voice user ID")?;
+        self.ssrc_users.retain(|_, u| *u != user);
+        if remote == self.ssrc || self.ssrc_users.contains_key(&remote) {
+            return Err("Conflicting voice SSRC".into());
+        }
+        self.ssrc_users.insert(remote, user);
+        self.unmapped_ssrcs.remove(&remote);
         Ok(())
     }
 
