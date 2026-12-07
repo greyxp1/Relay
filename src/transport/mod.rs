@@ -779,8 +779,13 @@ impl<'a> Call<'a> {
         // Playback receives a plain RTP header without extensions or padding.
         let mut rtp_header: [u8; 12] = header[..12].try_into().unwrap();
         rtp_header[0] = 0x80;
-        let Some(packet) = mls.decrypt_voice(user, payload, rtp_header) else {
-            return Ok(());
+        let packet = if payload.is_empty() {
+            rtp_header.to_vec()
+        } else {
+            let Some(packet) = mls.decrypt_voice(user, payload, rtp_header) else {
+                return Ok(());
+            };
+            packet
         };
         // Playback is polled alongside transport and can drain a full queue once this send yields.
         let frame = ReceivedFrame { user, ssrc, packet };

@@ -21,6 +21,7 @@ struct Speaker {
     ssrc: Option<u32>,
     seen: Instant,
     voiced: Option<Instant>,
+    padding: u16,
 }
 
 impl Speaker {
@@ -166,7 +167,11 @@ impl Playback {
     }
 
     pub fn push(&mut self, frame: ReceivedFrame) -> Result<(), String> {
-        let ReceivedFrame { user, ssrc, packet } = frame;
+        let ReceivedFrame {
+            user,
+            ssrc,
+            mut packet,
+        } = frame;
         if self
             .speakers
             .get(&user)
@@ -189,6 +194,15 @@ impl Playback {
         let speaker = self.speakers.get_mut(&user).unwrap();
         speaker.ssrc = Some(ssrc);
         speaker.seen = Instant::now();
+        // Senders probe bandwidth with padding-only packets that share the previous timestamp.
+        // Their sequence gaps would become zero-length losses, which stall opusdec's FEC delay
+        // on its empty placeholder, so playback numbers only media packets.
+        if packet.len() == 12 {
+            speaker.padding = speaker.padding.wrapping_add(1);
+            return Ok(());
+        }
+        let sequence = u16::from_be_bytes([packet[2], packet[3]]).wrapping_sub(speaker.padding);
+        packet[2..4].copy_from_slice(&sequence.to_be_bytes());
         // Opus DTX comfort-noise frames are a few bytes. Anything larger carries voice.
         if packet.len() > 12 + 24 {
             speaker.voiced = Some(speaker.seen);
@@ -267,6 +281,7 @@ impl Playback {
             ssrc: None,
             seen: Instant::now(),
             voiced: None,
+            padding: 0,
         })
     }
 

@@ -246,6 +246,7 @@ pub(super) fn clear_len(packet: &[u8]) -> Option<usize> {
 }
 
 /// The Opus payload of a decrypted packet without extension content or padding.
+/// Padding-only packets yield an empty payload.
 pub(super) fn opus<'a>(header: &[u8], plain: &'a [u8]) -> Option<&'a [u8]> {
     if header[1] & 127 != OPUS_PT {
         return None;
@@ -263,9 +264,7 @@ pub(super) fn opus<'a>(header: &[u8], plain: &'a [u8]) -> Option<&'a [u8]> {
     } else {
         0
     };
-    plain
-        .get(start..plain.len().checked_sub(padding)?)
-        .filter(|p| !p.is_empty())
+    plain.get(start..plain.len().checked_sub(padding)?)
 }
 
 pub(super) fn sender_report(ssrc: u32, timestamp: u32, packets: u64, octets: u64) -> Vec<u8> {
