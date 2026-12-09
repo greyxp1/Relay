@@ -22,10 +22,6 @@
     pluginPath = pkgs.lib.makeSearchPath "lib/gstreamer-1.0" (with pkgs.gst_all_1; [
       (pkgs.lib.getLib gstreamer) gst-plugins-base gst-plugins-good gst-plugins-ugly gst-plugins-bad pipewire
     ]);
-    mediaEnv = {
-      GST_PLUGIN_SYSTEM_PATH_1_0 = pluginPath;
-      LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibraries;
-    };
     companion = pkgs.rustPlatform.buildRustPackage {
       pname = "relay";
       version = "0.1.0";
@@ -37,18 +33,17 @@
         lockFile = ./Cargo.lock;
         outputHashes."davey-0.2.0" = davey.outputHash;
       };
-      nativeBuildInputs = [pkgs.pkg-config pkgs.makeWrapper pkgs.rustPlatform.bindgenHook];
+      nativeBuildInputs = [pkgs.pkg-config pkgs.makeBinaryWrapper pkgs.rustPlatform.bindgenHook];
       buildInputs = runtimeLibraries;
-      env = mediaEnv;
       doCheck = false;
       postInstall = ''
         install -Dm644 ${davey}/LICENSE "$out/share/licenses/relay/davey"
         install -Dm644 "$cargoDeps"/aws-lc-sys-*/LICENSE "$out/share/licenses/relay/aws-lc-sys"
       '';
       postFixup = ''
-        wrapProgram $out/bin/relay \
-          --prefix LD_LIBRARY_PATH : ${mediaEnv.LD_LIBRARY_PATH} \
-          --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${mediaEnv.GST_PLUGIN_SYSTEM_PATH_1_0}
+        mkdir -p $out/libexec
+        mv $out/bin/relay $out/libexec/relay
+        makeWrapper $out/libexec/relay $out/bin/relay --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${pluginPath}
       '';
       meta.mainProgram = "relay";
     };
@@ -65,11 +60,12 @@
     '';
   in {
     packages.${system} = {default = companion; inherit companion plugin;};
-    devShells.${system}.default = pkgs.mkShell (mediaEnv // {
+    devShells.${system}.default = pkgs.mkShell {
+      GST_PLUGIN_SYSTEM_PATH_1_0 = pluginPath;
       packages = [pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.clippy pkgs.pkg-config pkgs.nodejs pkgs.typescript];
       nativeBuildInputs = [pkgs.rustPlatform.bindgenHook];
       buildInputs = runtimeLibraries;
-    });
+    };
     nixosModules.default = {config, lib, ...}: let
       cfg = config.services.relay;
     in {
