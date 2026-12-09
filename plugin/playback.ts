@@ -253,7 +253,8 @@ export class BrowserPlayback {
       if (!(bytes[1] & 1)) return
       if (this.decoderCount >= 128) throw new Error('Too many video streams.')
       if (!globalThis.VideoDecoder) throw new Error('This browser needs WebCodecs video decoding support to show the preview.')
-      const codec = streamVideoCodec(bytes.subarray(18), bytes[1] >> 1)
+      const kind = bytes[1] >> 1
+      const codec = streamVideoCodec(bytes.subarray(18), kind)
       const active = () => !this.closed && screen.decoding === entry
       const decoder = new VideoDecoder({
         output: frame => {
@@ -265,7 +266,13 @@ export class BrowserPlayback {
             }
           }).catch(error => { if (active()) this.fail(error, user) }).finally(() => frame.close())
         },
-        error: error => { if (active()) this.fail(error, user) },
+        error: error => {
+          if (!active()) return
+          // Chromium decodes H.265 only through platform decoders, which Linux often lacks. Viewers still receive it.
+          this.fail(error.name === 'NotSupportedError'
+            ? new Error(`This browser cannot decode ${['H.264', 'H.265', 'AV1'][kind]}, so the stream preview is unavailable.`)
+            : error, user)
+        },
       })
       entry = { last: -1, decoder }
       screen.decoding = entry
