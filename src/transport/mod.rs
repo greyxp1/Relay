@@ -44,6 +44,14 @@ use mls::Mls;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const USERS: usize = 256;
 const DEADLINE: Duration = Duration::from_secs(30);
+/// Discord's web client announces this camera budget whatever the capture size.
+const CAMERA: capture::VideoSettings = capture::VideoSettings {
+    codec: Codec::H264,
+    width: 1280,
+    height: 720,
+    fps: 30,
+    bitrate: 2_500_000,
+};
 
 // Deliberately neither Debug nor Serialize. Never include credentials or remote
 // payloads/native MLS error strings in errors, callbacks, or logs.
@@ -63,12 +71,17 @@ pub enum Mode {
     /// `speaking` is the announced Speaking flag. Muted callers clear it and stop input.
     /// A full `video` queue drops the frame and requests a keyframe. `keyframes`
     /// names a user whose camera the caller must restart from a keyframe.
+    /// While `camera` is on, H.264 `camera_frames` are sent, and the caller must
+    /// encode a keyframe for each `camera_keyframes` notification.
     Voice {
         input: mpsc::Receiver<capture::Frame>,
         output: mpsc::Sender<ReceivedFrame>,
         video: mpsc::Sender<ReceivedVideo>,
         keyframes: watch::Receiver<u64>,
         speaking: watch::Receiver<bool>,
+        camera: watch::Receiver<bool>,
+        camera_frames: mpsc::Receiver<capture::Frame>,
+        camera_keyframes: mpsc::Sender<()>,
     },
     /// The caller must force a capture keyframe for each bounded request notification.
     /// `codecs` lists what capture can encode. `codec` starts as the codec capture
@@ -212,14 +225,22 @@ enum Input {
     Frame(Option<capture::Frame>),
     /// A user whose remote camera must restart from a keyframe.
     Keyframe(u64),
+    /// Our camera turned on or off.
+    Camera,
 }
 
 async fn next_input(mode: &mut Mode, video_ready: bool) -> Input {
     Input::Frame(match mode {
         Mode::Voice {
-            input, keyframes, ..
+            input,
+            keyframes,
+            camera,
+            camera_frames,
+            ..
         } => tokio::select! {
             frame = input.recv() => frame,
+            frame = camera_frames.recv(), if video_ready => frame,
+            Ok(()) = camera.changed() => return Input::Camera,
             Ok(()) = keyframes.changed() => return Input::Keyframe(*keyframes.borrow_and_update()),
         },
         Mode::GoLive {
@@ -313,8 +334,12 @@ struct Call<'a> {
     discovered: bool,
     ssrc: u32,
     video_ssrc: Option<(u32, u32)>,
-    // Go Live sending.
+    // Go Live or camera sending.
     video_codec: Codec,
+    /// The video last announced as active in a Video message.
+    announced: Option<capture::VideoSettings>,
+    /// A restarted camera's timestamps continue from the current RTP clock.
+    rebase: bool,
     /// Discord wants no stream video for now.
     paused: bool,
     pacing: Option<(pacer::Pacer, rate::Rate)>,
@@ -368,10 +393,8 @@ impl<'a> Call<'a> {
             return Err("Invalid voice credentials".into());
         }
         let mut ws = open(&c.endpoint).await?;
-        let mut identify = json!({"server_id":c.server_id,"channel_id":c.channel_id,"user_id":c.user_id,"session_id":c.session_id.as_str(),"token":c.token.as_str(),"max_dave_protocol_version":DAVE_PROTOCOL_VERSION,"video":true});
-        if video {
-            identify["streams"] = json!([{"type":"screen","rid":"100","quality":100}]);
-        }
+        let kind = if video { "screen" } else { "video" };
+        let identify = json!({"server_id":c.server_id,"channel_id":c.channel_id,"user_id":c.user_id,"session_id":c.session_id.as_str(),"token":c.token.as_str(),"max_dave_protocol_version":DAVE_PROTOCOL_VERSION,"video":true,"streams":[{"type":kind,"rid":"100","quality":100}]});
         event(&mut ws, 0, identify).await?;
         let negotiation_timeout = if video {
             Duration::from_secs(90)
@@ -408,6 +431,8 @@ impl<'a> Call<'a> {
             ssrc: 0,
             video_ssrc: None,
             video_codec,
+            announced: None,
+            rebase: false,
             paused: false,
             pacing,
             audio_sender: Sender::new(),
@@ -442,6 +467,7 @@ impl<'a> Call<'a> {
                         }
                         self.request_camera_keyframes().await?;
                     }
+                    Input::Camera => self.update_camera().await?,
                 },
                 size = when_some(self.udp.as_ref().map(|udp| udp.recv(&mut buffer))) => {
                     let size = size.map_err(|_| "Voice UDP receive failed")?;
@@ -503,11 +529,69 @@ impl<'a> Call<'a> {
     fn request_keyframe(&mut self) -> Result<(), String> {
         self.need_keyframe = true;
         self.last_keyframe_request = Some(Instant::now());
-        if let Mode::GoLive { keyframes, .. } = &self.mode {
-            if let Err(TrySendError::Closed(())) = keyframes.try_send(()) {
-                return Err("Keyframe request channel closed".into());
-            }
+        let keyframes = match &self.mode {
+            Mode::GoLive { keyframes, .. } => keyframes,
+            Mode::Voice {
+                camera_keyframes, ..
+            } => camera_keyframes,
+        };
+        if let Err(TrySendError::Closed(())) = keyframes.try_send(()) {
+            return Err("Keyframe request channel closed".into());
         }
+        Ok(())
+    }
+
+    /// The video being sent: the stream, or our camera while it is on.
+    fn video_settings(&self) -> Option<capture::VideoSettings> {
+        match &self.mode {
+            Mode::GoLive { settings, .. } => Some(*settings),
+            Mode::Voice { camera, .. } => camera.borrow().then_some(CAMERA),
+        }
+    }
+
+    /// Starts or stops sending our camera.
+    async fn update_camera(&mut self) -> Result<(), String> {
+        let Mode::Voice { camera, .. } = &mut self.mode else {
+            return Ok(());
+        };
+        let on = *camera.borrow_and_update();
+        if on == self.pacing.is_some() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        self.pacing = on.then(|| {
+            let rate = rate::Rate::new(CAMERA.bitrate, now);
+            (pacer::Pacer::new(rate.bitrate(), now), rate)
+        });
+        self.status.video_bitrate = self.pacing.as_ref().map_or(0, |(_, rate)| rate.bitrate());
+        self.report();
+        self.need_keyframe = on;
+        self.rebase = on;
+        self.paused = false;
+        self.announce_video().await
+    }
+
+    /// Sends a Video message the way Discord's client does: stopped video keeps
+    /// its stream entry, inactive, with zero SSRCs.
+    async fn announce_video(&mut self) -> Result<(), String> {
+        let (Some((video, rtx)), Some(_)) = (self.video_ssrc, &self.cipher) else {
+            return Ok(());
+        };
+        let current = self.video_settings();
+        let Some(capture::VideoSettings {
+            width,
+            height,
+            fps,
+            bitrate,
+            ..
+        }) = current.or(self.announced)
+        else {
+            return Ok(());
+        };
+        let active = current.is_some();
+        let (video_ssrc, rtx_ssrc) = if active { (video, rtx) } else { (0, 0) };
+        event(&mut self.ws, 12, json!({"audio_ssrc":self.ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":rtx_ssrc,"streams":[{"type":"video","rid":"100","ssrc":video,"rtx_ssrc":rtx,"active":active,"quality":100,"max_bitrate":bitrate,"max_framerate":fps,"max_resolution":{"type":"fixed","width":width,"height":height}}]})).await?;
+        self.announced = current;
         Ok(())
     }
 
@@ -591,6 +675,7 @@ impl<'a> Call<'a> {
                 sequence,
                 ssrc,
                 self.video_codec,
+                matches!(self.mode, Mode::GoLive { .. }),
                 self.transport_sequence,
                 &packet,
             );
@@ -707,14 +792,12 @@ impl<'a> Call<'a> {
 
     async fn send_frame(&mut self, frame: capture::Frame) -> Result<(), String> {
         let video = frame.codec != Codec::Opus;
-        if video && matches!(self.mode, Mode::Voice { .. }) {
-            return Err("Encoded frame does not match transport mode".into());
-        }
         let limit = if video { 1024 * 1024 } else { 4096 };
         if frame.data.is_empty() || frame.data.len() > limit {
             return Err("Invalid encoded media frame size".into());
         }
-        if !self.media_ready() {
+        // A stopped camera's queued frames are dropped.
+        if !self.media_ready() || (video && self.pacing.is_none()) {
             return Ok(());
         }
         // Paused, or capture is still switching to Discord's codec.
@@ -731,6 +814,16 @@ impl<'a> Call<'a> {
                 return Ok(());
             }
             self.need_keyframe = false;
+        }
+        if video && std::mem::take(&mut self.rebase) {
+            let now = Instant::now();
+            let sender = &mut self.video_sender;
+            let ticks =
+                u128::from(frame.pts.nseconds()) * u128::from(frame.codec.clock()) / 1_000_000_000;
+            sender.origin = sender
+                .timestamp_at(now, frame.codec)
+                .wrapping_sub(ticks as u32);
+            sender.last_pts = None;
         }
         let (sender, step, ssrc) = if video {
             (
@@ -1008,9 +1101,9 @@ impl<'a> Call<'a> {
             vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":rtp::OPUS_PT})];
         let encode: &[Codec] = match &self.mode {
             Mode::GoLive { codecs, .. } => codecs,
-            Mode::Voice { .. } => &[],
+            Mode::Voice { .. } => &[Codec::H264],
         };
-        // Discord prefers lower priorities. Voice only offers decoding H.264.
+        // Discord prefers lower priorities. Voice sends and receives H.264 cameras.
         for (index, codec) in [Codec::Av1, Codec::H265, Codec::H264]
             .into_iter()
             .filter(|codec| *codec == Codec::H264 || encode.contains(codec))
@@ -1031,7 +1124,7 @@ impl<'a> Call<'a> {
     }
 
     fn on_rtcp(&mut self, rtcp: &[u8]) -> Result<(), String> {
-        let Some((video, _)) = self.video_ssrc else {
+        let (Some((video, _)), Some(_)) = (self.video_ssrc, &self.pacing) else {
             return Ok(());
         };
         let Some(feedback) = rtp::feedback(rtcp, video) else {
@@ -1052,14 +1145,19 @@ impl<'a> Call<'a> {
         Ok(())
     }
 
-    /// Pauses at quality 0, otherwise follows the requested quality.
+    /// Pauses a stream at quality 0, otherwise follows the requested quality.
     fn on_sink_wants(&mut self, d: &Value) -> Result<(), String> {
-        let (Mode::GoLive { settings, .. }, Some((video, _))) = (&self.mode, self.video_ssrc)
-        else {
+        let (Some(settings), Some((video, _))) = (self.video_settings(), self.video_ssrc) else {
             return Ok(());
         };
         let maximum = settings.bitrate;
-        let Some(quality) = d[&video.to_string()].as_u64().or_else(|| d["any"].as_u64()) else {
+        let wants = [d[&video.to_string()].as_u64(), d["any"].as_u64()];
+        let quality = if matches!(self.mode, Mode::Voice { .. }) {
+            // Like Discord's client, a camera ignores zero wants and defaults to full quality.
+            wants.into_iter().flatten().find(|&q| q > 0).unwrap_or(100)
+        } else if let Some(quality) = wants.into_iter().flatten().next() {
+            quality
+        } else {
             return Ok(());
         };
         let paused = quality == 0;
@@ -1226,24 +1324,26 @@ impl<'a> Call<'a> {
         if self.ssrc == 0 {
             return Err("Invalid local SSRC".into());
         }
-        if self.pacing.is_some() {
-            let streams = d["streams"]
-                .as_array()
-                .filter(|streams| streams.len() <= 8)
-                .ok_or("Missing allocated video streams")?;
-            let mut allocated = streams
-                .iter()
-                .filter(|stream| stream["rid"].as_str() == Some("100"));
-            let stream = allocated.next().ok_or("Missing allocated screen RID")?;
-            if allocated.next().is_some() {
-                return Err("Duplicate allocated screen RID".into());
-            }
-            let (video, rtx) = (int(stream, "ssrc")?, int(stream, "rtx_ssrc")?);
-            if video == 0 || rtx == 0 || video == rtx || video == self.ssrc || rtx == self.ssrc {
-                return Err("Invalid allocated video SSRCs".into());
-            }
-            self.video_ssrc = Some((video, rtx));
+        let streams = d["streams"]
+            .as_array()
+            .filter(|streams| streams.len() <= 8)
+            .ok_or("Missing allocated video streams")?;
+        let mut allocated = streams
+            .iter()
+            .filter(|stream| stream["rid"].as_str() == Some("100"));
+        let (video, rtx) = match allocated.next() {
+            Some(stream) => (int(stream, "ssrc")?, int(stream, "rtx_ssrc")?),
+            // Discord's client assumes these when Ready allocates no streams.
+            None if streams.is_empty() => (self.ssrc.wrapping_add(1), self.ssrc.wrapping_add(2)),
+            None => return Err("Missing allocated video RID".into()),
+        };
+        if allocated.next().is_some() {
+            return Err("Duplicate allocated video RID".into());
         }
+        if video == 0 || rtx == 0 || video == rtx || video == self.ssrc || rtx == self.ssrc {
+            return Err("Invalid allocated video SSRCs".into());
+        }
+        self.video_ssrc = Some((video, rtx));
         let ip = d["ip"]
             .as_str()
             .and_then(|ip| ip.parse::<IpAddr>().ok())
@@ -1291,18 +1391,8 @@ impl<'a> Call<'a> {
             })
             .ok_or("Invalid transport key")?;
         self.cipher = Some(rtp::Cipher::new(&key)?);
-        if let Mode::GoLive { settings, .. } = &self.mode {
-            let capture::VideoSettings {
-                width,
-                height,
-                fps,
-                bitrate,
-                ..
-            } = *settings;
-            let (video, rtx) = self.video_ssrc.ok_or("Missing allocated video SSRCs")?;
-            // Advertise before MLS readiness so an official viewer can join.
-            event(&mut self.ws, 12, json!({"audio_ssrc":self.ssrc,"video_ssrc":video,"rtx_ssrc":rtx,"streams":[{"type":"video","rid":"100","ssrc":video,"rtx_ssrc":rtx,"active":true,"quality":100,"max_bitrate":bitrate,"max_framerate":fps,"max_resolution":{"type":"fixed","width":width,"height":height}}]})).await?;
-        }
+        // Advertise before MLS readiness so an official viewer can join.
+        self.announce_video().await?;
         let version = version(d, "dave_protocol_version")?;
         self.new_key_package(version).await
     }

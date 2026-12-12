@@ -48,6 +48,8 @@ type RTC = {
 type Connection = { id: string; rtc: RTC; owner?: string; source?: string; ready: boolean; started: boolean; ended?: boolean };
 type Screen = { stream: MediaStream; id: string };
 type Watch = { ssrc: number; recovering: boolean; timer?: ReturnType<typeof setTimeout> };
+type Camera = { connection: Connection; device: string; stream?: MediaStream; encoded?: MediaStreamTrack; id?: string };
+declare const MediaStreamTrackProcessor: new (init: { track: MediaStreamTrack }) => { readable: ReadableStream<VideoFrame> };
 
 const settings = definePluginSettings({
     autoShare: { type: OptionType.BOOLEAN, description: "Start sharing with saved settings when joining voice", hidden: true, default: false },
@@ -65,6 +67,7 @@ let active = false;
 let speakingTimer: ReturnType<typeof setInterval> | undefined;
 let lastSpeakers = new Set<string>();
 let captureTrack: MediaStreamTrack | undefined;
+let camera: Camera | undefined;
 let preparing: { id: string; resolve: () => void; reject: (error: Error) => void } | undefined;
 let originalCapture: typeof navigator.mediaDevices.getDisplayMedia;
 let registry: { add: (stream: MediaStream) => string; remove: (id: string) => void };
@@ -99,6 +102,7 @@ function closePlayback() {
     preparing = undefined;
     clearInterval(speakingTimer);
     speakingTimer = undefined;
+    stopCamera();
     const current = playback;
     playback = undefined;
     starting = undefined;
@@ -113,6 +117,12 @@ function closePlayback() {
 }
 function control(message: any) {
     if (message.op === "deviceError") { toast("Relay: " + message.error); return; }
+    if (message.op === "cameraError") {
+        stopCamera();
+        toast("Relay: Camera encoding failed. " + message.error);
+        disableCamera();
+        return;
+    }
     if (message.op === "captureEnded") {
         endCapture();
         if (message.error) toast("Relay: " + message.error);
@@ -129,6 +139,8 @@ function control(message: any) {
     const connection = [...connections.values()].find(c => c.id === message.id);
     if (!connection) return;
     if (message.op === "cameraEnded") removeScreen(message.user);
+    else if (message.op === "cameraBitrate") playback?.socket.postMessage({ cameraBitrate: message.bitrate });
+    else if (message.op === "cameraKeyframe") playback?.socket.postMessage({ cameraKeyframe: true });
     else if (message.op === "speakers") {
         const speakers = new Set<string>(message.users);
         for (const user of new Set([...speakers, ...lastSpeakers])) {
@@ -148,6 +160,7 @@ function control(message: any) {
         connection.rtc.setState("RTC_DISCONNECTED");
         if (recoverable) connection.rtc._scheduleReconnect();
         if (message.error && (!recoverable || !wasReady)) toast("Relay: " + message.error);
+        syncCamera();
     } else if (message.op === "state") {
         const ready = !!message.ready;
         if (ready !== connection.ready) {
@@ -164,6 +177,7 @@ function control(message: any) {
             if (ready && !connection.started) {
                 connection.started = true;
                 if (connection.rtc.context === "default" && settings.store.autoShare) queueMicrotask(() => plugin.share(true));
+                syncCamera();
             }
         }
         if (ready) connection.rtc._handlePing(message.ping);
@@ -258,7 +272,52 @@ function voiceState() {
 function voiceVolume(user: string) {
     return MediaEngineStore.isLocalMute(user) ? 0 : MediaEngineStore.getLocalVolume(user) / 100;
 }
+// Discord's browser engine opens the camera only for its own voice connection, which Relay replaces.
+function syncCamera() {
+    const voice = [...connections.values()].find(connection => !connection.owner && connection.started && !connection.ended);
+    const store = MediaEngineStore as unknown as { isVideoEnabled(): boolean; getMediaEngine(): { getVideoInputDeviceId(): string } };
+    const device = voice && playback && store.isVideoEnabled() ? store.getMediaEngine().getVideoInputDeviceId() : undefined;
+    if (camera?.connection === voice && camera?.device === device) return;
+    stopCamera();
+    if (!voice || !device || device === "disabled") return;
+    const current: Camera = camera = { connection: voice, device };
+    // Discord's own camera constraints. A missing device falls back to another camera.
+    navigator.mediaDevices.getUserMedia({ audio: false, video: { width: 1280, deviceId: device } }).then(stream => {
+        if (camera !== current || !playback) { stream.getTracks().forEach(track => track.stop()); return; }
+        const [track] = stream.getVideoTracks();
+        const { rtc } = voice;
+        current.stream = stream;
+        current.encoded = track.clone();
+        current.id = registry.add(stream);
+        rtc.emit("video", rtc.guildId, rtc.channelId, rtc.userId, current.id, rtc.trueServerId);
+        track.addEventListener("ended", () => { if (camera === current) disableCamera(); });
+        send({ op: "camera", id: voice.id, on: true });
+        const { readable } = new MediaStreamTrackProcessor({ track: current.encoded });
+        playback.socket.postMessage({ camera: readable, id: voice.id, frameRate: track.getSettings().frameRate ?? 30 }, [readable]);
+    }).catch(error => {
+        if (camera !== current) return;
+        camera = undefined;
+        toast("Relay: Could not start the camera. " + (error?.message ?? error));
+        disableCamera();
+    });
+}
+function disableCamera() {
+    FluxDispatcher.dispatch({ type: "MEDIA_ENGINE_SET_VIDEO_ENABLED", enabled: false });
+}
+function stopCamera() {
+    const current = camera;
+    camera = undefined;
+    if (!current?.stream) return;
+    playback?.socket.postMessage({ camera: null });
+    send({ op: "camera", id: current.connection.id, on: false });
+    current.encoded?.stop();
+    current.stream.getTracks().forEach(track => track.stop());
+    registry.remove(current.id);
+    const { rtc } = current.connection;
+    rtc.emit("video", rtc.guildId, rtc.channelId, rtc.userId, null, rtc.trueServerId);
+}
 function syncVoice() {
+    syncCamera();
     if (!playback) return;
     const state = voiceState();
     const source = JSON.stringify(state);
@@ -604,6 +663,7 @@ const plugin = definePlugin({
         if (!connection.owner) removeCameras(rtc);
         if (!connection.ended) send({ op: "stop", id: connection.id });
         connections.delete(rtc);
+        syncCamera();
         if (reconnecting) return;
         if (rtc.isStreamSender()) endCapture();
         if (connection.owner) removeScreen(connection.owner);

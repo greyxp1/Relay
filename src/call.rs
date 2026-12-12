@@ -5,6 +5,7 @@ use crate::{
 };
 use crate::{when_some, WebSocket};
 use futures_util::{SinkExt, StreamExt};
+use gstreamer as gst;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::atomic::Ordering, time::Duration};
@@ -120,6 +121,16 @@ enum Command {
         id: String,
         user: String,
     },
+    Camera {
+        id: String,
+        on: bool,
+    },
+    /// The next binary message is our camera's H.264 access unit, timed in microseconds.
+    CameraFrame {
+        id: String,
+        keyframe: bool,
+        timestamp: u64,
+    },
 }
 
 struct Call {
@@ -127,6 +138,46 @@ struct Call {
     voice: watch::Sender<Voice>,
     keyframe: watch::Sender<u64>,
     capture: Option<mpsc::Sender<CaptureChange>>,
+    camera: Option<Camera>,
+}
+
+/// Our camera's encoded frames from the browser, for a voice call.
+struct Camera {
+    on: watch::Sender<bool>,
+    frames: mpsc::Sender<Frame>,
+    /// A frame was lost, so later frames wait for a keyframe.
+    waiting: bool,
+}
+
+impl Camera {
+    fn push(
+        &mut self,
+        id: &str,
+        keyframe: bool,
+        timestamp: u64,
+        data: Bytes,
+        output: &mpsc::Sender<Message>,
+    ) {
+        if !*self.on.borrow() || data.is_empty() || (self.waiting && !keyframe) {
+            return;
+        }
+        let Ok(data) = gst::Buffer::from_slice(data).into_mapped_buffer_readable() else {
+            return;
+        };
+        let pts = ClockTime::from_useconds(timestamp.min(u64::MAX / 1_000_000));
+        self.waiting = self
+            .frames
+            .try_send(Frame {
+                codec: Codec::H264,
+                pts,
+                data,
+                keyframe,
+            })
+            .is_err();
+        if self.waiting {
+            let _ = output.try_send(text(json!({"op":"cameraKeyframe", "id":id})));
+        }
+    }
 }
 impl Drop for Call {
     fn drop(&mut self) {
@@ -186,6 +237,7 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
     let mut prepared: Option<Prepared> = None;
     let mut picker: Option<Picker> = None;
     let mut stream_audio = None;
+    let mut camera_frame = None;
     let result = async {
         send(&mut sending, Message::Text("{}".into())).await?;
         let mut tick = time::interval(Duration::from_millis(250));
@@ -220,12 +272,16 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                                 let (keyframe, _) = watch::channel(0);
                                 let (replacement, replacements) = mpsc::channel(1);
                                 let (audio, stream_samples) = mpsc::channel(3);
+                                let (camera_on, camera_state) = watch::channel(false);
+                                let (camera_frames, camera_input) = mpsc::channel(4);
+                                let camera = (!streaming).then_some(Camera { on: camera_on, frames: camera_frames, waiting: true });
                                 if !streaming {
                                     stream_audio = Some(audio);
                                 }
                                 let (output, finished, call_id, keyframes) = (output.clone(), finished.clone(), id.clone(), keyframe.clone());
                                 let task = tokio::task::spawn_local(async move {
-                                    let controls = Controls { voice: settings, keyframe: keyframes, capture: replacements, stream_samples };
+                                    let controls = Controls { voice: settings, keyframe: keyframes, capture: replacements, stream_samples,
+                                        camera: Some((camera_state, camera_input)) };
                                     let (result, recovered) = run(credentials, capture, controls, &call_id, &output).await;
                                     let error = result.err();
                                     if let Some(error) = &error {
@@ -233,7 +289,7 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                                     }
                                     let _ = finished.send((call_id, tokio::task::id(), recovered, error)).await;
                                 });
-                                calls.insert(id, Call { task, voice, keyframe, capture: streaming.then_some(replacement) });
+                                calls.insert(id, Call { task, voice, keyframe, capture: streaming.then_some(replacement), camera });
                             }
                             Command::Stop { id } => { calls.remove(&id); }
                             Command::Reconnect { id, endpoint, token } => {
@@ -247,6 +303,13 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                             Command::Keyframe { id, user } => {
                                 if let (Some(call), Ok(user)) = (calls.get(&id), user.parse()) { call.keyframe.send_replace(user); }
                             }
+                            Command::Camera { id, on } => {
+                                if let Some(camera) = calls.get_mut(&id).and_then(|call| call.camera.as_mut()) {
+                                    camera.on.send_replace(on);
+                                    camera.waiting = true;
+                                }
+                            }
+                            Command::CameraFrame { id, keyframe, timestamp } => camera_frame = Some((id, keyframe, timestamp)),
                             Command::PrepareShare { id, quality, audio, replace } => {
                                 if let Some((_, _, task)) = picker.take() { task.abort(); }
                                 prepared = None;
@@ -256,6 +319,12 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                                 if let Some((_, _, task)) = picker.take() { task.abort(); }
                                 prepared = None;
                             }
+                        }
+                    }
+                    Some(Ok(Message::Binary(data))) if camera_frame.is_some() => {
+                        let (id, keyframe, timestamp) = camera_frame.take().unwrap();
+                        if let Some(camera) = calls.get_mut(&id).and_then(|call| call.camera.as_mut()) {
+                            camera.push(&id, keyframe, timestamp, data, &output);
                         }
                     }
                     Some(Ok(Message::Binary(samples))) if samples.len() == STREAM_AUDIO_BYTES => {
@@ -327,6 +396,7 @@ struct Controls {
     keyframe: watch::Sender<u64>,
     capture: mpsc::Receiver<CaptureChange>,
     stream_samples: mpsc::Receiver<Bytes>,
+    camera: Option<(watch::Receiver<bool>, mpsc::Receiver<Frame>)>,
 }
 
 /// Runs media sessions until one ends, adopting replacement captures and
@@ -343,7 +413,7 @@ async fn run(
     loop {
         let change = tokio::select! {
             result = run_session(id, &credentials, &mut prepared, controls.voice.clone(),
-                &controls.keyframe, &mut controls.stream_samples, output) => {
+                &controls.keyframe, &mut controls.stream_samples, &mut controls.camera, output) => {
                 let recoverable = matches!(&result, Err(error) if error != "Capture ended" && error != "Browser connection closed")
                     && prepared.as_ref().is_some_and(|p| p.capture.error().is_none());
                 return (result, prepared.filter(|_| recoverable));
@@ -364,6 +434,8 @@ async fn run(
     }
 }
 
+// `run` keeps borrowing the capture control while a session runs.
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     id: &str,
     credentials: &Credentials,
@@ -371,6 +443,7 @@ async fn run_session(
     mut settings: watch::Receiver<Voice>,
     keyframe: &watch::Sender<u64>,
     stream_samples: &mut mpsc::Receiver<Bytes>,
+    camera: &mut Option<(watch::Receiver<bool>, mpsc::Receiver<Frame>)>,
     output: &mpsc::Sender<Message>,
 ) -> Result<(), String> {
     let (status_tx, mut status_rx) = watch::channel(transport::Status::default());
@@ -434,12 +507,16 @@ async fn run_session(
         native.set_volume(current.speaker_volume(), &current.users);
         playback = Some(native);
         voice_capture = Some(mic);
+        let (camera, camera_frames) = camera.take().ok_or("Camera controls missing")?;
         Mode::Voice {
             input,
             output: received,
             video: camera_tx,
             keyframes: keyframe.subscribe(),
             speaking: voice_rx,
+            camera,
+            camera_frames,
+            camera_keyframes: keyframe_tx,
         }
     };
     let streaming = matches!(&mode, Mode::GoLive { .. });
@@ -478,9 +555,14 @@ async fn run_session(
             changed = status_rx.changed() => {
                 changed.map_err(|_| "Media status closed")?;
                 let status = *status_rx.borrow_and_update();
-                if streaming && status.video_bitrate != 0 && status.video_bitrate != bitrate {
+                if status.video_bitrate != bitrate && (status.video_bitrate != 0 || !streaming) {
                     bitrate = status.video_bitrate;
-                    capture.set_video_bitrate(bitrate)?;
+                    if streaming {
+                        capture.set_video_bitrate(bitrate)?;
+                    } else {
+                        let message = text(json!({"op":"cameraBitrate", "id":id, "bitrate":bitrate}));
+                        output.send(message).await.map_err(|_| "Browser connection closed")?;
+                    }
                 }
                 let state = text(json!({"op":"state", "id":id, "ready":status.transport_ready, "ping":status.ping}));
                 output.send(state).await.map_err(|_| "Browser connection closed")?;
@@ -583,7 +665,13 @@ async fn run_session(
                 preview_waiting = true;
                 let _ = capture.request_keyframe();
             }
-            Some(()) = keyframe_rx.recv(), if streaming => { let _ = capture.request_keyframe(); }
+            Some(()) = keyframe_rx.recv() => {
+                if streaming {
+                    let _ = capture.request_keyframe();
+                } else {
+                    output.send(text(json!({"op":"cameraKeyframe", "id":id}))).await.map_err(|_| "Browser connection closed")?;
+                }
+            }
             _ = tick.tick() => {
                 if let Some(error) = capture.error() {
                     prepared.take();

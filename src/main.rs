@@ -73,9 +73,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn serve(stream: TcpStream, clients: Arc<Semaphore>) {
     let mut permit = None;
+    // Camera frames arrive whole, within the transport's 1 MiB video frame limit.
     let config = WebSocketConfig::default()
-        .max_message_size(Some(16384))
-        .max_frame_size(Some(16384));
+        .max_message_size(Some(1024 * 1024))
+        .max_frame_size(Some(1024 * 1024));
     // The callback error type is fixed by tungstenite.
     #[allow(clippy::result_large_err)]
     let callback = |request: &Request, response: Response| {

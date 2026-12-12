@@ -187,12 +187,13 @@ pub(super) fn header(sequence: u16, timestamp: u32, ssrc: u32, marker: bool, kin
 
 /// Video RTP header and its length. RFC 8285 one-byte elements in Discord's
 /// sender-side numbering: transport sequence (5) and abs-send-time (3), then
-/// screen content (7) and RID "100" (11) unless repairing. RTX keeps DAVE
-/// ciphertext and appends the original sequence.
+/// content type (7, screen or unspecified for a camera) and RID "100" (11)
+/// unless repairing. RTX keeps DAVE ciphertext and appends the original sequence.
 pub(super) fn video_header(
     sequence: u16,
     ssrc: u32,
     codec: Codec,
+    screen: bool,
     transport: u16,
     packet: &super::pacer::Packet,
 ) -> ([u8; 34], usize) {
@@ -230,7 +231,7 @@ pub(super) fn video_header(
     ]);
     match original {
         Some(original) => h[24..26].copy_from_slice(&original.to_be_bytes()),
-        None => h[23..29].copy_from_slice(&[0x70, 1, 0xb2, b'1', b'0', b'0']),
+        None => h[23..29].copy_from_slice(&[0x70, u8::from(screen), 0xb2, b'1', b'0', b'0']),
     }
     (h, 16 + size + usize::from(original.is_some()) * 2)
 }
