@@ -21,6 +21,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures",
+ "zeroize",
 ]
 
 [[package]]
@@ -442,8 +443,9 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "davey"
-version = "0.2.0"
-source = "git+https://github.com/Snazzah/davey?rev=0a2e5202872ec29570c92503b48952b3d82af0d4#0a2e5202872ec29570c92503b48952b3d82af0d4"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7cc53e8798a54ae001b9f846c560d1997339c5e57b930932d45dcab8f424c77"
 dependencies = [
  "aead",
  "aes",
@@ -466,6 +468,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -832,6 +835,7 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
+ "zeroize",
 ]
 
 [[package]]

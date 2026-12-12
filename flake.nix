@@ -5,11 +5,10 @@
   outputs = {nixpkgs, ...}: let
     system = "x86_64-linux";
     pkgs = nixpkgs.legacyPackages.${system};
-    davey = pkgs.fetchFromGitHub {
-      owner = "Snazzah";
-      repo = "davey";
-      rev = "0a2e5202872ec29570c92503b48952b3d82af0d4";
-      hash = "sha256-1zjoWavhwDsFse+BxGBl/sCfwCwo4EpPEjI9bkmPIjU=";
+    # The davey crate does not ship its license.
+    daveyLicense = pkgs.fetchurl {
+      url = "https://raw.githubusercontent.com/Snazzah/davey/64689408b1040e9f0bab584f92541a3225af0cd8/LICENSE";
+      hash = "sha256-kHYABrbmx2pnR23jm+4l5C5YRnnqxdYIdlNV1dVOivo=";
     };
     # PipeWire 1.6.9 predates the merged keepalive fix in !3096.
     pipewire = pkgs.pipewire.overrideAttrs (old: {
@@ -29,15 +28,12 @@
         root = ./.;
         fileset = pkgs.lib.fileset.unions [./Cargo.toml ./Cargo.lock ./build.rs ./src];
       };
-      cargoLock = {
-        lockFile = ./Cargo.lock;
-        outputHashes."davey-0.2.0" = davey.outputHash;
-      };
+      cargoLock.lockFile = ./Cargo.lock;
       nativeBuildInputs = [pkgs.pkg-config pkgs.makeBinaryWrapper pkgs.rustPlatform.bindgenHook];
       buildInputs = runtimeLibraries;
       doCheck = false;
       postInstall = ''
-        install -Dm644 ${davey}/LICENSE "$out/share/licenses/relay/davey"
+        install -Dm644 ${daveyLicense} "$out/share/licenses/relay/davey"
         install -Dm644 "$cargoDeps"/aws-lc-sys-*/LICENSE "$out/share/licenses/relay/aws-lc-sys"
       '';
       postFixup = ''

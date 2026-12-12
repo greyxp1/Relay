@@ -4,18 +4,11 @@ use crate::capture::Codec;
 use davey::{DaveSession, MediaType, ProposalsOperationType, SigningKeyPair};
 use std::{collections::BTreeMap, num::NonZeroU16, rc::Rc};
 use tokio::time::Instant;
-use zeroize::Zeroize;
 
 /// One ephemeral signing identity for all related voice and Go Live sessions.
 pub struct Identity {
     pub user_id: u64,
     keys: SigningKeyPair,
-}
-
-impl Drop for Identity {
-    fn drop(&mut self) {
-        self.keys.private.zeroize();
-    }
 }
 
 impl Identity {
