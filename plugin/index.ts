@@ -430,16 +430,10 @@ const plugin = definePlugin({
     settings,
     dependencies: ["EquicordToolbox"],
     patches: [{
-        find: '"RTCConnectionStatus"',
+        find: "hasConnectedChannel:null!=",
         replacement: {
             match: /(text:)(\i)(,textVariant:\i,hasVideo:\i,className:\i\[\i\],hasConnectedChannel:null!=(\i))/,
             replace: "$1$self.voiceStatus($2,$4)$3",
-        },
-    }, {
-        find: '"RTCConnectionMenu"',
-        replacement: {
-            match: /(style:\{paddingTop:4,height:"auto"\},className:\i\.\i\[\i\],children:)(\i)/,
-            replace: "$1$self.voiceStatus($2)",
         },
     }, {
         find: "RTCConnection.connect(...): Attempting to connect on destroyed instance.",
@@ -609,7 +603,7 @@ const plugin = definePlugin({
     removeStreamOutput(output: StreamOutput) {
         if (streamOutputs.delete(output)) playback?.removeStreamAudio(output);
     },
-    voiceStatus(label: React.ReactNode, channel = SelectedChannelStore.getVoiceChannelId()) {
+    voiceStatus(label: React.ReactNode, channel?: string) {
         const connection = connections.get(RTCConnectionStore.getRTCConnection());
         return connection?.ready && connection.rtc.channelId === channel ? "Relay Connected" : label;
     },
