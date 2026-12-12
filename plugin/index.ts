@@ -524,14 +524,6 @@ const plugin = definePlugin({
     }, {
         find: "ApplicationStreamPreviewUploadManager",
         replacement: { match: /removeAttribute\("srcObject"\)(?<=(\i)\..+?)/, replace: "pause(),$1.srcObject=null" },
-    }, {
-        find: "DISCONNECT_FROM_VOICE_CHANNEL]",
-        replacement: { match: /\[\i\.\i\.DISCONNECT_FROM_VOICE_CHANNEL/,
-            replace: '["RELAY_SCREEN_SHARE"]:{onTrigger(){$self.share(true)},keyEvents:{keyUp:!1,keyDown:!0}},$&' },
-    }, {
-        find: '"push-to-talk-priority"',
-        replacement: { match: /=\[(\{id:.{0,25}value:\i\.\i\.UNASSIGNED)/,
-            replace: '=[{id:"relay-screen-share",value:"RELAY_SCREEN_SHARE",label:"Relay Screenshare"},$1' },
     }],
     async share(instant = false) {
         if (!active) return;
