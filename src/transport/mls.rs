@@ -178,6 +178,13 @@ impl Mls {
         Ok(&self.scratch)
     }
 
+    pub fn decrypt_video(&mut self, user: u64, frame: &[u8]) -> Option<Vec<u8>> {
+        self.session
+            .decrypt(user, MediaType::VIDEO, frame)
+            .ok()
+            .filter(|frame| !frame.is_empty())
+    }
+
     pub fn decrypt_voice(&mut self, user: u64, frame: &[u8], header: [u8; 12]) -> Option<Vec<u8>> {
         if frame.is_empty() {
             return None;

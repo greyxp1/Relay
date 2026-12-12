@@ -33,6 +33,7 @@ use tokio_tungstenite::{
 use zeroize::Zeroizing;
 mod annex_b;
 mod av1;
+mod camera;
 mod mls;
 mod pacer;
 mod rate;
@@ -60,9 +61,13 @@ pub struct Credentials {
 /// Each mode owns only the bounded queues it uses. Keep capacities at most 64.
 pub enum Mode {
     /// `speaking` is the announced Speaking flag. Muted callers clear it and stop input.
+    /// A full `video` queue drops the frame and requests a keyframe. `keyframes`
+    /// names a user whose camera the caller must restart from a keyframe.
     Voice {
         input: mpsc::Receiver<capture::Frame>,
         output: mpsc::Sender<ReceivedFrame>,
+        video: mpsc::Sender<ReceivedVideo>,
+        keyframes: watch::Receiver<u64>,
         speaking: watch::Receiver<bool>,
     },
     /// The caller must force a capture keyframe for each bounded request notification.
@@ -93,6 +98,20 @@ pub struct ReceivedFrame {
     pub user: u64,
     pub ssrc: u32,
     pub packet: Vec<u8>,
+}
+
+/// A remote camera's decrypted H.264 access unit, or the end of that camera.
+pub enum ReceivedVideo {
+    /// `timestamp` is in 90 kHz ticks, increasing within a stream. The first
+    /// frame of a stream is a keyframe that replaces any earlier decoder.
+    Frame {
+        user: u64,
+        first: bool,
+        keyframe: bool,
+        timestamp: u64,
+        data: Vec<u8>,
+    },
+    Ended(u64),
 }
 
 /// Cancel by dropping the future. Errors are sanitized.
@@ -189,9 +208,20 @@ fn endpoint(value: &str) -> Result<String, String> {
     Ok(format!("wss://{value}/?v=8"))
 }
 
-async fn next_frame(mode: &mut Mode, video_ready: bool) -> Option<capture::Frame> {
-    match mode {
-        Mode::Voice { input, .. } => input.recv().await,
+enum Input {
+    Frame(Option<capture::Frame>),
+    /// A user whose remote camera must restart from a keyframe.
+    Keyframe(u64),
+}
+
+async fn next_input(mode: &mut Mode, video_ready: bool) -> Input {
+    Input::Frame(match mode {
+        Mode::Voice {
+            input, keyframes, ..
+        } => tokio::select! {
+            frame = input.recv() => frame,
+            Ok(()) = keyframes.changed() => return Input::Keyframe(*keyframes.borrow_and_update()),
+        },
         Mode::GoLive {
             video, audio: None, ..
         } if video_ready => video.recv().await,
@@ -203,7 +233,7 @@ async fn next_frame(mode: &mut Mode, video_ready: bool) -> Option<capture::Frame
             tokio::select! { frame = video.recv(), if video_ready => frame, frame = audio.recv() => frame }
         }
         Mode::GoLive { .. } => std::future::pending().await,
-    }
+    })
 }
 
 // Audio and video have independent RTP sequence numbers, clocks and reports.
@@ -263,6 +293,9 @@ struct Call<'a> {
     users: BTreeSet<String>,
     ssrc_users: BTreeMap<u32, u64>,
     unmapped_ssrcs: BTreeSet<u32>,
+    /// Remote cameras by the SSRC of their received layer.
+    cameras: BTreeMap<u32, camera::Camera>,
+    sink_wants: Value,
     mls: Option<Mls>,
     external: Option<Vec<u8>>,
     group: u64,
@@ -356,6 +389,8 @@ impl<'a> Call<'a> {
             resume_deadline: None,
             ssrc_users: BTreeMap::new(),
             unmapped_ssrcs: BTreeSet::new(),
+            cameras: BTreeMap::new(),
+            sink_wants: Value::Null,
             mls: None,
             external: None,
             group,
@@ -399,9 +434,15 @@ impl<'a> Call<'a> {
             tokio::select! {
                 _ = when_some(deadline.map(|at| time::sleep_until(at.into()))) => self.send_video().await?,
                 _ = tick.tick() => self.tick().await?,
-                frame = next_frame(&mut self.mode, video_ready) => {
-                    self.send_frame(frame.ok_or("Media input ended")?).await?;
-                }
+                input = next_input(&mut self.mode, video_ready) => match input {
+                    Input::Frame(frame) => self.send_frame(frame.ok_or("Media input ended")?).await?,
+                    Input::Keyframe(user) => {
+                        if let Some(camera) = self.cameras.values_mut().find(|camera| camera.user == user) {
+                            camera.waiting = true;
+                        }
+                        self.request_camera_keyframes().await?;
+                    }
+                },
                 size = when_some(self.udp.as_ref().map(|udp| udp.recv(&mut buffer))) => {
                     let size = size.map_err(|_| "Voice UDP receive failed")?;
                     self.on_udp(&mut buffer[..size]).await?;
@@ -623,7 +664,26 @@ impl<'a> Call<'a> {
         if self.media_ready() {
             self.announce().await?;
         }
+        self.request_camera_keyframes().await?;
         self.report();
+        Ok(())
+    }
+
+    /// Sends picture loss indications for cameras waiting on a keyframe.
+    async fn request_camera_keyframes(&mut self) -> Result<(), String> {
+        if !self.media_ready() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let due: Vec<_> = self
+            .cameras
+            .iter_mut()
+            .filter_map(|(&ssrc, camera)| camera.request_keyframe(now).then_some(ssrc))
+            .collect();
+        for ssrc in due {
+            let pli = rtp::picture_loss(self.ssrc, ssrc);
+            self.send_sealed(&pli[..8], &[&pli[8..]]).await?;
+        }
         Ok(())
     }
 
@@ -763,9 +823,16 @@ impl<'a> Call<'a> {
             return Ok(());
         };
         let (header, plain) = packet.split_at(clear);
-        let Some(payload) = rtp::opus(header, plain) else {
+        let Some(payload) = rtp::payload(header, plain) else {
             return Ok(());
         };
+        match header[1] & 127 {
+            rtp::OPUS_PT => {}
+            kind if kind == rtp::payload_types(Codec::H264).0 => {
+                return self.on_camera(header, payload).await;
+            }
+            _ => return Ok(()),
+        }
         let ssrc = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
         let Some(&user) = self.ssrc_users.get(&ssrc) else {
             if self.unmapped_ssrcs.insert(ssrc) {
@@ -793,6 +860,128 @@ impl<'a> Call<'a> {
             .send(frame)
             .await
             .map_err(|_| "Playback queue closed".into())
+    }
+
+    async fn on_camera(&mut self, header: &[u8], payload: &[u8]) -> Result<(), String> {
+        let ssrc = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        let (Mode::Voice { video, .. }, Some(camera), Some(mls)) =
+            (&self.mode, self.cameras.get_mut(&ssrc), self.mls.as_mut())
+        else {
+            return Ok(());
+        };
+        let sequence = u16::from_be_bytes([header[2], header[3]]);
+        let timestamp = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        camera.push(sequence, timestamp, header[1] & 0x80 != 0, payload);
+        while let Some(frame) = camera.pop(Instant::now()) {
+            let Some(data) = mls.decrypt_video(camera.user, &frame.data) else {
+                camera.waiting = true;
+                continue;
+            };
+            let received = ReceivedVideo::Frame {
+                user: camera.user,
+                first: !camera.started,
+                keyframe: frame.keyframe,
+                timestamp: frame.timestamp,
+                data,
+            };
+            match video.try_send(received) {
+                Ok(()) => camera.started = true,
+                Err(TrySendError::Full(_)) => camera.waiting = true,
+                Err(TrySendError::Closed(_)) => return Err("Camera queue closed".into()),
+            }
+        }
+        if camera.waiting {
+            self.request_camera_keyframes().await?;
+        }
+        Ok(())
+    }
+
+    /// Follows a remote user's Video message the way Discord's client does: the
+    /// camera is on while `video_ssrc` is nonzero, and its best layer is requested.
+    async fn on_video(&mut self, d: &Value) -> Result<(), String> {
+        // Users already in the call may announce their audio SSRC only here.
+        if d["audio_ssrc"].as_u64().is_some_and(|ssrc| ssrc != 0) {
+            self.map_ssrc(d, int(d, "audio_ssrc")?)?;
+        }
+        let user = id(&d["user_id"])?;
+        if !matches!(self.mode, Mode::Voice { .. })
+            || user == self.credentials.user_id
+            || !self.users.contains(&user)
+        {
+            return Ok(());
+        }
+        let user = user.parse::<u64>().map_err(|_| "Malformed voice user ID")?;
+        let mut layers = Vec::new();
+        if d["video_ssrc"].as_u64().is_some_and(|ssrc| ssrc != 0) {
+            for stream in d["streams"].as_array().into_iter().flatten().take(8) {
+                let Some(ssrc) = stream["ssrc"].as_u64().and_then(|s| u32::try_from(s).ok()) else {
+                    continue;
+                };
+                if ssrc != 0 && ssrc != self.ssrc {
+                    layers.push((stream["quality"].as_u64().unwrap_or(100), ssrc));
+                }
+            }
+            if layers.is_empty() {
+                layers.push((100, int(d, "video_ssrc")?));
+            }
+        }
+        layers.sort_unstable();
+        let selected = layers.pop().map(|(_, ssrc)| ssrc);
+        let layers = layers.into_iter().map(|(_, ssrc)| ssrc).collect();
+        let current = self
+            .cameras
+            .iter()
+            .find(|(_, camera)| camera.user == user)
+            .map(|(&ssrc, _)| ssrc);
+        match (current, selected) {
+            (Some(current), Some(selected)) if current == selected => {
+                self.cameras.get_mut(&current).unwrap().layers = layers;
+            }
+            (current, Some(selected)) => {
+                if let Some(current) = current {
+                    self.cameras.remove(&current);
+                }
+                self.cameras
+                    .insert(selected, camera::Camera::new(user, layers));
+            }
+            (Some(_), None) => self.end_camera(user).await?,
+            (None, None) => {}
+        }
+        self.update_sink_wants().await
+    }
+
+    async fn end_camera(&mut self, user: u64) -> Result<(), String> {
+        let Mode::Voice { video, .. } = &self.mode else {
+            return Ok(());
+        };
+        let before = self.cameras.len();
+        self.cameras.retain(|_, camera| camera.user != user);
+        if self.cameras.len() != before {
+            video
+                .send(ReceivedVideo::Ended(user))
+                .await
+                .map_err(|_| "Camera queue closed")?;
+        }
+        Ok(())
+    }
+
+    /// Receives the best layer of each camera and no other layers.
+    async fn update_sink_wants(&mut self) -> Result<(), String> {
+        if !matches!(self.mode, Mode::Voice { .. }) {
+            return Ok(());
+        }
+        let mut wants = json!({"any":100});
+        for (ssrc, camera) in &self.cameras {
+            wants[ssrc.to_string()] = json!(100);
+            for layer in &camera.layers {
+                wants[layer.to_string()] = json!(0);
+            }
+        }
+        if wants != self.sink_wants {
+            event(&mut self.ws, 15, wants.clone()).await?;
+            self.sink_wants = wants;
+        }
+        Ok(())
     }
 
     async fn on_discovery(&mut self, packet: &[u8]) -> Result<(), String> {
@@ -973,13 +1162,12 @@ impl<'a> Call<'a> {
                 self.users.remove(&user);
                 let user = user.parse::<u64>().map_err(|_| "Malformed voice user ID")?;
                 self.ssrc_users.retain(|_, u| *u != user);
+                self.end_camera(user).await?;
+                self.update_sink_wants().await?;
             }
             15 => self.on_sink_wants(d)?,
             5 => self.map_ssrc(d, int(d, "ssrc")?)?,
-            // Users already in the call may announce their audio SSRC only here.
-            12 if d["audio_ssrc"].as_u64().is_some_and(|ssrc| ssrc != 0) => {
-                self.map_ssrc(d, int(d, "audio_ssrc")?)?
-            }
+            12 => self.on_video(d).await?,
             21 => {
                 let mls = self.mls.as_ref().ok_or("DAVE transition before session")?;
                 if version(d, "protocol_version")? != mls.session.protocol_version().get() {

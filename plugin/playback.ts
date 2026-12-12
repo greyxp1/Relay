@@ -71,7 +71,7 @@ function streamVideoCodec(data: Uint8Array, kind: number) {
   throw new Error('The received keyframe has no video configuration.')
 }
 
-// Encoded preview frames arrive from the local companion.
+// Encoded preview and remote camera frames arrive from the local companion.
 interface PlaybackDecoder {
   last: number
   decoder: VideoDecoder

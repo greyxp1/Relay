@@ -245,12 +245,9 @@ pub(super) fn clear_len(packet: &[u8]) -> Option<usize> {
     (packet.len() >= size).then_some(size)
 }
 
-/// The Opus payload of a decrypted packet without extension content or padding.
+/// The payload of a decrypted packet without extension content or padding.
 /// Padding-only packets yield an empty payload.
-pub(super) fn opus<'a>(header: &[u8], plain: &'a [u8]) -> Option<&'a [u8]> {
-    if header[1] & 127 != OPUS_PT {
-        return None;
-    }
+pub(super) fn payload<'a>(header: &[u8], plain: &'a [u8]) -> Option<&'a [u8]> {
     let start = if header[0] & 16 != 0 {
         usize::from(u16::from_be_bytes([
             header[header.len() - 2],
@@ -281,6 +278,14 @@ pub(super) fn sender_report(ssrc: u32, timestamp: u32, packets: u64, octets: u64
     report.extend(ssrc.to_be_bytes());
     report.extend(*b"\x01\x05relay\0");
     report
+}
+
+/// A reduced-size picture loss indication (RFC 4585).
+pub(super) fn picture_loss(sender: u32, media: u32) -> [u8; 12] {
+    let mut packet = [0x81, 206, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+    packet[4..8].copy_from_slice(&sender.to_be_bytes());
+    packet[8..].copy_from_slice(&media.to_be_bytes());
+    packet
 }
 
 pub(super) fn receiver_report(ssrc: u32) -> [u8; 8] {

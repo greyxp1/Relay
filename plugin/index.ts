@@ -105,11 +105,7 @@ function closePlayback() {
     endCapture();
     current?.close();
     for (const output of streamOutputs) output.updateAudioElement();
-    for (const screen of screens.values()) {
-        registry?.remove(screen.id);
-        screen.stream.getTracks().forEach(track => track.stop());
-    }
-    screens.clear();
+    for (const owner of [...screens.keys()]) removeScreen(owner);
     for (const url of urls) URL.revokeObjectURL(url);
     urls = [];
     for (const user of lastSpeakers) FluxDispatcher.dispatch({ type: "SPEAKING", context: "default", userId: user, speakingFlags: 0 });
@@ -132,7 +128,8 @@ function control(message: any) {
     }
     const connection = [...connections.values()].find(c => c.id === message.id);
     if (!connection) return;
-    if (message.op === "speakers") {
+    if (message.op === "cameraEnded") removeScreen(message.user);
+    else if (message.op === "speakers") {
         const speakers = new Set<string>(message.users);
         for (const user of new Set([...speakers, ...lastSpeakers])) {
             if (speakers.has(user) === lastSpeakers.has(user)) continue;
@@ -145,6 +142,7 @@ function control(message: any) {
         const recoverable = !connection.rtc.isStreamSender() || !!message.recoverable;
         const wasReady = connection.ready;
         connection.ended = true;
+        if (!connection.owner) removeCameras(connection.rtc);
         if (connection.rtc.isStreamSender() && !recoverable) endCapture();
         connection.ready = false;
         connection.rtc.setState("RTC_DISCONNECTED");
@@ -171,19 +169,33 @@ function control(message: any) {
         if (ready) connection.rtc._handlePing(message.ping);
     }
 }
+// A stream connection shows its owner's preview. The voice connection shows remote cameras.
+function emitVideo(owner: string, id: string | null) {
+    for (const { rtc, owner: sender } of connections.values()) {
+        if (sender ? sender === owner : owner !== rtc.userId) rtc.emit("video", rtc.guildId, rtc.channelId, owner, id, rtc.trueServerId);
+    }
+}
 function screenStream(owner: string, stream: MediaStream) {
     let screen = screens.get(owner);
     if (!screen) {
         stream = stream.clone();
         screen = { stream, id: registry.add(stream) };
         screens.set(owner, screen);
-        for (const connection of connections.values()) {
-            if (connection.owner === owner) {
-                connection.rtc.emit("video", connection.rtc.guildId, connection.rtc.channelId, owner, screen.id, connection.rtc.trueServerId);
-            }
-        }
+        emitVideo(owner, screen.id);
     }
     return screen;
+}
+function removeScreen(owner: string) {
+    playback?.removeScreen(owner);
+    const screen = screens.get(owner);
+    if (!screen) return;
+    screens.delete(owner);
+    registry.remove(screen.id);
+    screen.stream.getTracks().forEach(track => track.stop());
+    emitVideo(owner, null);
+}
+function removeCameras(rtc: RTC) {
+    for (const owner of [...screens.keys()]) if (owner !== rtc.userId) removeScreen(owner);
 }
 async function ensurePlayback() {
     if (starting) return starting;
@@ -191,8 +203,8 @@ async function ensurePlayback() {
         const current = new BrowserPlayback((message, owner, recover) => {
             if (playback !== current) return;
             if (recover && owner) {
-                const connection = [...connections.values()].find(c => c.owner === owner);
-                if (connection) send({ op: "keyframe", id: connection.id });
+                const connection = [...connections.values()].find(c => c.owner === owner) ?? [...connections.values()].find(c => !c.owner);
+                if (connection) send({ op: "keyframe", id: connection.id, user: owner });
             } else if (message) {
                 if (owner) toast("Relay: " + message);
                 else fail(message);
@@ -589,15 +601,13 @@ const plugin = definePlugin({
         watched.delete(rtc);
         const connection = connections.get(rtc);
         if (!connection) return;
+        if (!connection.owner) removeCameras(rtc);
         if (!connection.ended) send({ op: "stop", id: connection.id });
         connections.delete(rtc);
         if (reconnecting) return;
         if (rtc.isStreamSender()) endCapture();
-        if (connection.owner) {
-            playback?.removeScreen(connection.owner);
-            const screen = screens.get(connection.owner);
-            if (screen) { registry.remove(screen.id); screen.stream.getTracks().forEach(t => t.stop()); screens.delete(connection.owner); }
-        } else {
+        if (connection.owner) removeScreen(connection.owner);
+        else {
             for (const child of [...connections.values()]) this.disconnect(child.rtc);
         }
         if (!connections.size) closePlayback();
