@@ -265,6 +265,28 @@ pub(super) fn payload<'a>(header: &[u8], plain: &'a [u8]) -> Option<&'a [u8]> {
     plain.get(start..plain.len().checked_sub(padding)?)
 }
 
+/// The transport-wide sequence number among a decrypted packet's one-byte
+/// extension elements, under the ID Relay sends it with.
+pub(super) fn transport_sequence(header: &[u8], plain: &[u8]) -> Option<u16> {
+    let [.., 0xbe, 0xde, high, low] = *header else {
+        return None;
+    };
+    if header[0] & 16 == 0 {
+        return None;
+    }
+    let mut elements = plain.get(..usize::from(u16::from_be_bytes([high, low])) * 4)?;
+    while let [first, rest @ ..] = elements {
+        let size = usize::from(first & 15) + 1;
+        match first >> 4 {
+            0 => elements = rest,
+            15 => return None,
+            5 if size == 2 => return Some(u16::from_be_bytes([*rest.first()?, *rest.get(1)?])),
+            _ => elements = rest.get(size..)?,
+        }
+    }
+    None
+}
+
 pub(super) fn sender_report(ssrc: u32, timestamp: u32, packets: u64, octets: u64) -> Vec<u8> {
     let now = now();
     let mut report = vec![0x80, 200, 0, 6];

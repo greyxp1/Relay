@@ -38,6 +38,7 @@ mod mls;
 mod pacer;
 mod rate;
 mod rtp;
+mod twcc;
 pub use mls::Identity;
 use mls::Mls;
 
@@ -355,6 +356,7 @@ struct Call<'a> {
     video_sender: Sender,
     rtx_sender: Sender,
     transport_sequence: u16,
+    twcc: twcc::Twcc,
     need_keyframe: bool,
     last_keyframe_request: Option<Instant>,
     media_epoch: Option<u64>,
@@ -452,6 +454,7 @@ impl<'a> Call<'a> {
             video_sender: Sender::new(),
             rtx_sender: Sender::new(),
             transport_sequence: 1,
+            twcc: twcc::Twcc::new(),
             need_keyframe: video,
             last_keyframe_request: None,
             media_epoch: None,
@@ -742,6 +745,9 @@ impl<'a> Call<'a> {
                 self.next_heartbeat = now + interval;
             }
         }
+        while let Some(feedback) = self.twcc.feedback(self.ssrc) {
+            self.send_sealed(&feedback[..8], &[&feedback[8..]]).await?;
+        }
         if now >= self.next_report {
             let (video, rtx) = self.video_ssrc.unwrap_or((self.ssrc, self.ssrc));
             let audio_time = self.audio_sender.timestamp_at(now, Codec::Opus);
@@ -931,6 +937,10 @@ impl<'a> Call<'a> {
             return Ok(());
         };
         let (header, plain) = packet.split_at(clear);
+        let ssrc = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        if let Some(sequence) = rtp::transport_sequence(header, plain) {
+            self.twcc.record(sequence, ssrc, std::time::Instant::now());
+        }
         let Some(payload) = rtp::payload(header, plain) else {
             return Ok(());
         };
@@ -941,7 +951,6 @@ impl<'a> Call<'a> {
             }
             _ => return Ok(()),
         }
-        let ssrc = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
         let Some(&user) = self.ssrc_users.get(&ssrc) else {
             if self.unmapped_ssrcs.insert(ssrc) {
                 eprintln!("Dropping audio from unmapped SSRC {ssrc}");
