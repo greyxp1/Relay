@@ -260,14 +260,17 @@ function discordAudioDevice(input: boolean): string {
 }
 function voiceState() {
     const users: Record<string, number> = {};
+    const hidden: string[] = [];
+    const store = MediaEngineStore as unknown as { isLocalVideoDisabled(user: string): boolean };
     for (const state of Object.values(VoiceStateStore.getVoiceStatesForChannel(SelectedChannelStore.getVoiceChannelId()) ?? {})) {
         const volume = voiceVolume(state.userId);
         if (volume !== 1) users[state.userId] = volume;
+        if (store.isLocalVideoDisabled(state.userId)) hidden.push(state.userId);
     }
     return { source: discordAudioDevice(true) || null, volume: MediaEngineStore.getInputVolume() / 100,
         mute: MediaEngineStore.isMute(), deaf: MediaEngineStore.isDeaf(),
         output: discordAudioDevice(false), outputVolume: MediaEngineStore.getOutputVolume() / 100,
-        users };
+        users, hidden };
 }
 function voiceVolume(user: string) {
     return MediaEngineStore.isLocalMute(user) ? 0 : MediaEngineStore.getLocalVolume(user) / 100;

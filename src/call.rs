@@ -8,7 +8,11 @@ use futures_util::{SinkExt, StreamExt};
 use gstreamer as gst;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::atomic::Ordering,
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
@@ -30,6 +34,9 @@ struct Voice {
     output_volume: f64,
     #[serde(deserialize_with = "user_volumes")]
     users: HashMap<u64, f64>,
+    /// Users whose camera Discord's "Disable Video" hides locally.
+    #[serde(default, deserialize_with = "user_ids")]
+    hidden: BTreeSet<u64>,
 }
 
 impl Voice {
@@ -49,6 +56,13 @@ fn user_volumes<'de, D: serde::Deserializer<'de>>(
     HashMap::<String, f64>::deserialize(deserializer)?
         .into_iter()
         .map(|(user, volume)| Ok((user.parse().map_err(serde::de::Error::custom)?, volume)))
+        .collect()
+}
+
+fn user_ids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeSet<u64>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|user| user.parse().map_err(serde::de::Error::custom))
         .collect()
 }
 
@@ -454,6 +468,7 @@ async fn run_session(
         watch::channel(prepared.as_ref().map_or(Codec::H264, |p| p.video.codec));
     let (keyframe_tx, mut keyframe_rx) = mpsc::channel(1);
     let (voice_tx, voice_rx) = watch::channel(!current.mute && !current.deaf);
+    let (hidden_tx, hidden) = watch::channel(current.hidden.clone());
     let (send, input) = mpsc::channel(4);
     let user = credentials.identity.user_id;
     let mut voice_capture = None;
@@ -517,6 +532,7 @@ async fn run_session(
             camera,
             camera_frames,
             camera_keyframes: keyframe_tx,
+            hidden,
         }
     };
     let streaming = matches!(&mode, Mode::GoLive { .. });
@@ -604,6 +620,7 @@ async fn run_session(
                 // Remember the request so mute/volume updates do not reopen unavailable hardware.
                 current = next;
                 voice_tx.send_replace(!current.mute && !current.deaf);
+                hidden_tx.send_if_modified(|hidden| std::mem::replace(hidden, current.hidden.clone()) != current.hidden);
             }
             permit = send.reserve(), if pending_frame.is_some() => {
                 permit.map_err(|_| "Media sender closed")?.send(pending_frame.take().unwrap());

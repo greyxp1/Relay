@@ -72,7 +72,8 @@ pub enum Mode {
     /// A full `video` queue drops the frame and requests a keyframe. `keyframes`
     /// names a user whose camera the caller must restart from a keyframe.
     /// While `camera` is on, H.264 `camera_frames` are sent, and the caller must
-    /// encode a keyframe for each `camera_keyframes` notification.
+    /// encode a keyframe for each `camera_keyframes` notification. Cameras of
+    /// `hidden` users are not received.
     Voice {
         input: mpsc::Receiver<capture::Frame>,
         output: mpsc::Sender<ReceivedFrame>,
@@ -82,6 +83,7 @@ pub enum Mode {
         camera: watch::Receiver<bool>,
         camera_frames: mpsc::Receiver<capture::Frame>,
         camera_keyframes: mpsc::Sender<()>,
+        hidden: watch::Receiver<BTreeSet<u64>>,
     },
     /// The caller must force a capture keyframe for each bounded request notification.
     /// `codecs` lists what capture can encode. `codec` starts as the codec capture
@@ -227,6 +229,8 @@ enum Input {
     Keyframe(u64),
     /// Our camera turned on or off.
     Camera,
+    /// The users whose cameras are hidden changed.
+    Hidden(BTreeSet<u64>),
 }
 
 async fn next_input(mode: &mut Mode, video_ready: bool) -> Input {
@@ -236,11 +240,13 @@ async fn next_input(mode: &mut Mode, video_ready: bool) -> Input {
             keyframes,
             camera,
             camera_frames,
+            hidden,
             ..
         } => tokio::select! {
             frame = input.recv() => frame,
             frame = camera_frames.recv(), if video_ready => frame,
             Ok(()) = camera.changed() => return Input::Camera,
+            Ok(()) = hidden.changed() => return Input::Hidden(hidden.borrow_and_update().clone()),
             Ok(()) = keyframes.changed() => return Input::Keyframe(*keyframes.borrow_and_update()),
         },
         Mode::GoLive {
@@ -316,6 +322,8 @@ struct Call<'a> {
     unmapped_ssrcs: BTreeSet<u32>,
     /// Remote cameras by the SSRC of their received layer.
     cameras: BTreeMap<u32, camera::Camera>,
+    /// Users whose cameras Discord's "Disable Video" hides locally.
+    hidden: BTreeSet<u64>,
     sink_wants: Value,
     mls: Option<Mls>,
     external: Option<Vec<u8>>,
@@ -402,8 +410,13 @@ impl<'a> Call<'a> {
             DEADLINE
         };
         let now = Instant::now();
+        let hidden = match &mode {
+            Mode::Voice { hidden, .. } => hidden.borrow().clone(),
+            Mode::GoLive { .. } => BTreeSet::new(),
+        };
         Ok(Self {
             mode,
+            hidden,
             users: BTreeSet::from([c.user_id.clone()]),
             credentials: c,
             status,
@@ -468,6 +481,7 @@ impl<'a> Call<'a> {
                         self.request_camera_keyframes().await?;
                     }
                     Input::Camera => self.update_camera().await?,
+                    Input::Hidden(hidden) => self.update_hidden(hidden).await?,
                 },
                 size = when_some(self.udp.as_ref().map(|udp| udp.recv(&mut buffer))) => {
                     let size = size.map_err(|_| "Voice UDP receive failed")?;
@@ -763,6 +777,7 @@ impl<'a> Call<'a> {
         let due: Vec<_> = self
             .cameras
             .iter_mut()
+            .filter(|(_, camera)| !self.hidden.contains(&camera.user))
             .filter_map(|(&ssrc, camera)| camera.request_keyframe(now).then_some(ssrc))
             .collect();
         for ssrc in due {
@@ -962,6 +977,9 @@ impl<'a> Call<'a> {
         else {
             return Ok(());
         };
+        if self.hidden.contains(&camera.user) {
+            return Ok(());
+        }
         let sequence = u16::from_be_bytes([header[2], header[3]]);
         let timestamp = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
         camera.push(sequence, timestamp, header[1] & 0x80 != 0, payload);
@@ -1043,6 +1061,19 @@ impl<'a> Call<'a> {
         self.update_sink_wants().await
     }
 
+    /// Like Discord's client, stops receiving hidden cameras. A shown camera
+    /// restarts from a keyframe.
+    async fn update_hidden(&mut self, hidden: BTreeSet<u64>) -> Result<(), String> {
+        for camera in self.cameras.values_mut() {
+            if self.hidden.contains(&camera.user) && !hidden.contains(&camera.user) {
+                *camera = camera::Camera::new(camera.user, std::mem::take(&mut camera.layers));
+            }
+        }
+        self.hidden = hidden;
+        self.update_sink_wants().await?;
+        self.request_camera_keyframes().await
+    }
+
     async fn end_camera(&mut self, user: u64) -> Result<(), String> {
         let Mode::Voice { video, .. } = &self.mode else {
             return Ok(());
@@ -1058,14 +1089,15 @@ impl<'a> Call<'a> {
         Ok(())
     }
 
-    /// Receives the best layer of each camera and no other layers.
+    /// Receives the best layer of each shown camera and no other layers.
     async fn update_sink_wants(&mut self) -> Result<(), String> {
         if !matches!(self.mode, Mode::Voice { .. }) {
             return Ok(());
         }
         let mut wants = json!({"any":100});
         for (ssrc, camera) in &self.cameras {
-            wants[ssrc.to_string()] = json!(100);
+            let shown = !self.hidden.contains(&camera.user);
+            wants[ssrc.to_string()] = json!(100 * u8::from(shown));
             for layer in &camera.layers {
                 wants[layer.to_string()] = json!(0);
             }
