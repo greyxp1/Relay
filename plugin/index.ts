@@ -284,8 +284,11 @@ function syncCamera() {
     stopCamera();
     if (!voice || !device || device === "disabled") return;
     const current: Camera = camera = { connection: voice, device };
-    // Discord's own camera constraints. A missing device falls back to another camera.
-    navigator.mediaDevices.getUserMedia({ audio: false, video: { width: 1280, deviceId: device } }).then(stream => {
+    // An ideal device ID can select a different, busy camera. Only fall back if the selected device is missing.
+    navigator.mediaDevices.getUserMedia({ audio: false, video: { width: 1280, deviceId: { exact: device } } }).catch(error => {
+        if (error?.name !== "OverconstrainedError") throw error;
+        return navigator.mediaDevices.getUserMedia({ audio: false, video: { width: 1280 } });
+    }).then(stream => {
         if (camera !== current || !playback) { stream.getTracks().forEach(track => track.stop()); return; }
         const [track] = stream.getVideoTracks();
         const { rtc } = voice;
