@@ -118,7 +118,7 @@ impl Mls {
     }
 
     pub fn prepare(&mut self, transition: u16) -> Result<(), String> {
-        if !self.external || self.pending.is_some() {
+        if !self.external {
             return Err("Invalid DAVE prepare transition".into());
         }
         self.session
@@ -132,18 +132,19 @@ impl Mls {
         Ok(())
     }
 
+    /// Busy calls overlap transitions, so a later prepare supersedes the tracked one
+    /// and executes for unknown IDs (stale, superseded or from before a recovery) are ignored.
     pub fn execute(&mut self, transition: u16) -> Result<(), String> {
-        if self.pending.map(|pending| pending.0) != Some(transition) {
-            return Err("Invalid DAVE execute transition".into());
-        }
         if !self
             .session
             .execute_transition(transition)
             .map_err(|_| "DAVE sender transition failed")?
         {
-            return Err("Invalid DAVE execute transition".into());
+            return Ok(());
         }
-        self.pending = None;
+        if self.pending.is_some_and(|pending| pending.0 == transition) {
+            self.pending = None;
+        }
         self.finish_transition();
         Ok(())
     }

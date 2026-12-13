@@ -1313,9 +1313,6 @@ impl<'a> Call<'a> {
                     return Err("Unprepared DAVE version change".into());
                 }
                 let transition = int(d, "transition_id")?;
-                if mls.pending.is_some() {
-                    return Err("Overlapping DAVE transitions".into());
-                }
                 self.begin_transition(transition).await?;
             }
             22 => {
@@ -1509,7 +1506,7 @@ impl<'a> Call<'a> {
             }
             return Ok(());
         }
-        if data.len() < 3 || mls.pending.is_some() {
+        if data.len() < 3 {
             return Err("Invalid MLS transition".into());
         }
         let transition = u16::from_be_bytes([data[0], data[1]]);
