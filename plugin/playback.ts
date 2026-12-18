@@ -253,8 +253,7 @@ export class BrowserPlayback {
       if (!(bytes[1] & 1)) return
       if (this.decoderCount >= 128) throw new Error('Too many video streams.')
       if (!globalThis.VideoDecoder) throw new Error('This browser needs WebCodecs video decoding support to show the preview.')
-      const kind = bytes[1] >> 1
-      const codec = streamVideoCodec(bytes.subarray(18), kind)
+      const codec = streamVideoCodec(bytes.subarray(18), bytes[1] >> 1)
       const active = () => !this.closed && screen.decoding === entry
       const decoder = new VideoDecoder({
         output: frame => {
@@ -268,10 +267,14 @@ export class BrowserPlayback {
         },
         error: error => {
           if (!active()) return
-          // Chromium decodes H.265 only through platform decoders, which Linux often lacks. Viewers still receive it.
-          this.fail(error.name === 'NotSupportedError'
-            ? new Error(`This browser cannot decode ${['H.264', 'H.265', 'AV1'][kind]}, so the stream preview is unavailable.`)
-            : error, user)
+          // Chromium decodes H.265 only through platform decoders, which Linux often lacks, so the preview is skipped quietly.
+          // Viewers still receive it. Chromium reports unsupported configurations as OperationError, which also covers other failures.
+          void VideoDecoder.isConfigSupported({ codec }).catch(() => ({ supported: true })).then(({ supported }) => {
+            if (!active()) return
+            if (supported) return this.fail(error, user)
+            this.reset(user)
+            this.failed.add(user)
+          })
         },
       })
       entry = { last: -1, decoder }
@@ -280,7 +283,7 @@ export class BrowserPlayback {
       // Allow decoder buffering so software AV1 previews can keep up with high-FPS capture.
       decoder.configure({ codec })
     }
-    if (time <= entry.last) return
+    if (time <= entry.last || entry.decoder.state === 'closed') return
     if (entry.decoder.decodeQueueSize >= 32) {
       this.reset(user)
       screen.recovering = true
