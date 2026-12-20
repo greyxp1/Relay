@@ -364,7 +364,8 @@ pub async fn serve(socket: WebSocket) -> Result<(), String> {
                         recovered.expires = Instant::now() + Duration::from_secs(60);
                         prepared = Some(recovered);
                     }
-                    send(&mut sending, text(json!({"op":"ended", "id":id, "error":error, "recoverable":recoverable}))).await?;
+                    let retry = !error.as_deref().is_some_and(|e| e.starts_with(transport::SESSION_CLOSED));
+                    send(&mut sending, text(json!({"op":"ended", "id":id, "error":error, "recoverable":recoverable, "retry":retry}))).await?;
                 }
                 result = when_some(picker.as_mut().map(|(_, _, task)| task)) => {
                     let result = result.unwrap_or_else(|_| Err("Screen picker stopped".into()));

@@ -158,7 +158,8 @@ function control(message: any) {
         if (connection.rtc.isStreamSender() && !recoverable) endCapture();
         connection.ready = false;
         connection.rtc.setState("RTC_DISCONNECTED");
-        if (recoverable) connection.rtc._scheduleReconnect();
+        // Discord already ended the session, so reconnecting with the same credentials is rejected again.
+        if (recoverable && message.retry) connection.rtc._scheduleReconnect();
         if (message.error && (!recoverable || !wasReady)) toast("Relay: " + message.error);
         syncCamera();
     } else if (message.op === "state") {

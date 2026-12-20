@@ -45,6 +45,8 @@ use mls::Mls;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const USERS: usize = 256;
 const DEADLINE: Duration = Duration::from_secs(30);
+/// Prefixes errors for closes that end the session, which a reconnect with the same credentials cannot recover.
+pub const SESSION_CLOSED: &str = "Discord closed the voice session";
 /// Discord's web client announces this camera budget whatever the capture size.
 const CAMERA: capture::VideoSettings = capture::VideoSettings {
     codec: Codec::H264,
@@ -493,7 +495,7 @@ impl<'a> Call<'a> {
                 message = self.ws.next() => match message {
                     // 4015 means the voice server crashed. Other 4xxx codes end the session.
                     Some(Ok(Message::Close(Some(frame)))) if !matches!(u16::from(frame.code), 1000..=3999 | 4015) => {
-                        return Err("Voice websocket closed".into());
+                        return Err(format!("{SESSION_CLOSED} ({} {})", u16::from(frame.code), frame.reason));
                     }
                     Some(Ok(message)) if !message.is_close() => {
                         self.on_message(message).await?;
