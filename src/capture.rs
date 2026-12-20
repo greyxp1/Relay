@@ -290,9 +290,18 @@ impl Capture {
             .ok_or("Missing audio encoder")?
             .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if let Some(map) = info.buffer().and_then(|b| b.map_readable().ok()) {
+                    // A single-sample peak makes background clicks and device noise look like
+                    // speech. Use the RMS level for this buffer so the speaking detector follows
+                    // sustained energy instead.
                     let samples = map.as_chunks::<2>().0.iter();
-                    let loudest = samples.map(|s| i16::from_le_bytes(*s).unsigned_abs()).max();
-                    level.fetch_max(loudest.unwrap_or(0), Ordering::Relaxed);
+                    let (energy, count) = samples.fold((0u64, 0u64), |(energy, count), sample| {
+                        let sample = u64::from(i16::from_le_bytes(*sample).unsigned_abs());
+                        (energy + sample * sample, count + 1)
+                    });
+                    let rms = energy
+                        .checked_div(count)
+                        .map_or(0, |e| (e as f64).sqrt() as u16);
+                    level.fetch_max(rms, Ordering::Relaxed);
                 }
                 gst::PadProbeReturn::Ok
             });
