@@ -21,6 +21,10 @@ use tokio::{
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use zeroize::Zeroizing;
 
+const SPEAKING_LEVEL: u16 = 512;
+/// Discord clients show a speaking ring while audio arrives, so frames stop after this much silence.
+const SPEAKING_HOLD: Duration = Duration::from_millis(300);
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Voice {
@@ -635,6 +639,12 @@ async fn run_session(
                     }
                     pending_frame = Some(frame);
                 } else if *voice_tx.borrow() {
+                    if capture.peak.swap(0, Ordering::Relaxed) > SPEAKING_LEVEL {
+                        heard = Some(Instant::now());
+                    }
+                    if !heard.is_some_and(|t| t.elapsed() < SPEAKING_HOLD) {
+                        continue;
+                    }
                     frame.pts += offset;
                     last_pts = frame.pts;
                     if let Err(mpsc::error::TrySendError::Closed(_)) = send.try_send(frame) {
@@ -703,8 +713,7 @@ async fn run_session(
                         device_error(output, format!("Could not play received stream audio. {error}"));
                     }
                     let mut speakers = native.speakers();
-                    if capture.peak.swap(0, Ordering::Relaxed) > 512 { heard = Some(Instant::now()); }
-                    if *voice_tx.borrow() && heard.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+                    if *voice_tx.borrow() && heard.is_some_and(|t| t.elapsed() < SPEAKING_HOLD) {
                         speakers.push(user);
                     }
                     speakers.sort_unstable();
