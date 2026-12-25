@@ -264,8 +264,7 @@ function voiceState() {
     const hidden: string[] = [];
     const store = MediaEngineStore as unknown as { isLocalVideoDisabled(user: string): boolean };
     for (const state of Object.values(VoiceStateStore.getVoiceStatesForChannel(SelectedChannelStore.getVoiceChannelId()) ?? {})) {
-        const volume = voiceVolume(state.userId);
-        if (volume !== 1) users[state.userId] = volume;
+        users[state.userId] = voiceVolume(state.userId);
         if (store.isLocalVideoDisabled(state.userId)) hidden.push(state.userId);
     }
     return { source: discordAudioDevice(true) || null, volume: MediaEngineStore.getInputVolume() / 100,

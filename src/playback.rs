@@ -160,7 +160,8 @@ impl Playback {
             .by_name("volume")
             .unwrap()
             .set_property("volume", volume.clamp(0.0, 10.0));
-        self.volumes.clone_from(users);
+        // Users who left keep their volume while their last audio plays.
+        self.volumes.extend(users);
         for (user, speaker) in &self.speakers {
             speaker.pad.set_property("volume", self.user_volume(*user));
         }
