@@ -195,8 +195,8 @@ impl Playback {
         speaker.ssrc = Some(ssrc);
         speaker.seen = Instant::now();
         // Senders probe bandwidth with padding-only packets that share the previous timestamp.
-        // Their sequence gaps would become zero-length losses, which stall opusdec's FEC delay
-        // on its empty placeholder, so playback numbers only media packets.
+        // Their sequence gaps would become losses without media time, so playback numbers only
+        // media packets.
         if packet.len() == 12 {
             speaker.padding = speaker.padding.wrapping_add(1);
             return Ok(());
@@ -264,10 +264,29 @@ impl Playback {
     fn create_speaker(&self) -> Result<Speaker, String> {
         // Keep queued loss notifications so the Opus decoder can conceal missing packets.
         let bin = gst::parse::bin_from_description(
-            "appsrc name=input is-live=true do-timestamp=true format=time max-buffers=32 leaky-type=downstream caps=application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=120 ! rtpjitterbuffer latency=60 do-lost=true max-dropout-time=1000 max-misorder-time=500 ! rtpopusdepay ! opusdec plc=true use-inband-fec=true ! audioconvert ! capsfilter caps=\"audio/x-raw,format=F32LE,rate=48000,channels=2\"",
+            "appsrc name=input is-live=true do-timestamp=true format=time max-buffers=32 leaky-type=downstream caps=application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=120 ! rtpjitterbuffer latency=60 do-lost=true max-dropout-time=1000 max-misorder-time=500 ! rtpopusdepay ! opusdec name=decoder plc=true use-inband-fec=true ! audioconvert ! capsfilter caps=\"audio/x-raw,format=F32LE,rate=48000,channels=2\"",
             true,
         )
         .map_err(|e| e.to_string())?;
+        // Lost padding and clock jitter produce losses shorter than Opus can conceal. opusdec's FEC
+        // delay keeps such a loss as its pending frame and discards the audio that follows.
+        bin.by_name("decoder")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+                match info.event().map(|event| event.view()) {
+                    Some(gst::EventView::Gap(gap))
+                        if gap
+                            .get()
+                            .1
+                            .is_some_and(|d| d < gst::ClockTime::from_useconds(2500)) =>
+                    {
+                        gst::PadProbeReturn::Drop
+                    }
+                    _ => gst::PadProbeReturn::Ok,
+                }
+            });
         let input = bin.by_name("input").unwrap().downcast::<AppSrc>().unwrap();
         self.pipeline.add(&bin).map_err(|e| e.to_string())?;
         bin.link(&self.mixer).map_err(|e| e.to_string())?;
