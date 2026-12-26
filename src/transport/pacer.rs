@@ -237,12 +237,17 @@ impl Pacer {
     }
 
     fn trim_history(&mut self, now: Instant) {
+        let mut trimmed = false;
         while self.history.front().is_some_and(|entry| {
             now.saturating_duration_since(entry.sent) >= HISTORY_AGE
                 || self.history.len() > 1024
                 || self.history_bytes > MAX_QUEUE_BYTES
         }) {
             self.history_bytes -= self.history.pop_front().unwrap().packet.range.len();
+            trimmed = true;
+        }
+        if !trimmed {
+            return;
         }
         let first = self.history.front().map(|entry| entry.sequence);
         let len = self.history.len();
