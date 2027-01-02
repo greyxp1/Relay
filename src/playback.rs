@@ -194,7 +194,6 @@ impl Playback {
         }
         let speaker = self.speakers.get_mut(&user).unwrap();
         speaker.ssrc = Some(ssrc);
-        speaker.seen = Instant::now();
         // Senders probe bandwidth with padding-only packets that share the previous timestamp.
         // Their sequence gaps would become losses without media time, so playback numbers only
         // media packets.
@@ -202,6 +201,7 @@ impl Playback {
             speaker.padding = speaker.padding.wrapping_add(1);
             return Ok(());
         }
+        speaker.seen = Instant::now();
         let sequence = u16::from_be_bytes([packet[2], packet[3]]).wrapping_sub(speaker.padding);
         packet[2..4].copy_from_slice(&sequence.to_be_bytes());
         // Opus DTX comfort-noise frames are a few bytes. Anything larger carries voice.
@@ -308,7 +308,9 @@ impl Playback {
     pub fn speakers(&mut self) -> Vec<u64> {
         let mut voiced = Vec::new();
         self.speakers.retain(|user, speaker| {
-            if speaker.seen.elapsed() > Duration::from_secs(30) {
+            // rtpjitterbuffer averages a pause into its packet spacing and then waits that long for the
+            // next lost packet, so a pause ends the speaker.
+            if speaker.seen.elapsed() > Duration::from_millis(500) {
                 speaker.detach(&self.pipeline, &self.mixer);
                 return false;
             }
