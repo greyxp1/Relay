@@ -332,6 +332,8 @@ struct Call<'a> {
     external: Option<Vec<u8>>,
     group: u64,
     dave_ready: bool,
+    /// True after a sole-member reset until another participant joins or MLS resumes.
+    alone: bool,
     recoveries: u8,
     seq_ack: i64,
     heartbeat: Option<Duration>,
@@ -435,6 +437,7 @@ impl<'a> Call<'a> {
             external: None,
             group,
             dave_ready: false,
+            alone: false,
             recoveries: 0,
             seq_ack: -1,
             heartbeat: None,
@@ -715,7 +718,7 @@ impl<'a> Call<'a> {
         if self.resume_deadline.is_some_and(|deadline| now >= deadline) {
             return Err("Voice websocket resume timed out".into());
         }
-        if self.users.len() == 1
+        if (self.users.len() == 1 || self.alone)
             && self
                 .mls
                 .as_ref()
@@ -1289,7 +1292,11 @@ impl<'a> Call<'a> {
                     return Err("Recognized user limit exceeded".into());
                 }
                 for value in added {
-                    self.users.insert(id(value)?);
+                    let user = id(value)?;
+                    if user != self.credentials.user_id {
+                        self.alone = false;
+                    }
+                    self.users.insert(user);
                 }
                 if self.users.len() > USERS {
                     return Err("Recognized user limit exceeded".into());
@@ -1316,6 +1323,10 @@ impl<'a> Call<'a> {
                 }
                 let transition = int(d, "transition_id")?;
                 self.begin_transition(transition).await?;
+                // Discord can send a sole-member reset without a preceding client_disconnect.
+                if transition == 0 && self.mls.as_ref().is_some_and(|m| !m.ready) {
+                    self.alone = true;
+                }
             }
             22 => {
                 let transition = int(d, "transition_id")?;
@@ -1330,6 +1341,7 @@ impl<'a> Call<'a> {
                 if int::<u64>(d, "epoch")? != 1 {
                     return Err("DAVE version migration unsupported".into());
                 }
+                self.alone = false;
                 self.new_key_package(version).await?;
             }
             _ => {}
@@ -1502,6 +1514,7 @@ impl<'a> Call<'a> {
             return Err("MLS message before external sender".into());
         }
         if op == 27 {
+            self.alone = false;
             // MLS state advances on commit, independently of the pending media-key switch.
             if let Some(commit) = mls.process_proposals(data, &recognized)? {
                 binary(&mut self.ws, 28, commit).await?;
@@ -1523,6 +1536,7 @@ impl<'a> Call<'a> {
         if matches!(accepted, Ok(false)) {
             return Ok(());
         }
+        self.alone = false;
         if accepted.is_err() {
             event(&mut self.ws, 31, json!({"transition_id":transition})).await?;
             if self.recoveries >= 3 {
